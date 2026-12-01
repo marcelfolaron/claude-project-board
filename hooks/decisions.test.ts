@@ -59,3 +59,8 @@ test('a page is held inside the pages there are', async () => {
   expect(pageOf(list, 0, -4)).toMatchObject({ items: [1], pages: 7 })
   expect(pageOf([], 0, 5)).toEqual({ items: [], page: 0, pages: 1 })
 })
+
+test("log_decision with an id records the person's chat answer to that entry, with their words", async () => {
+  expect(decisionInput({ id: 'd3', answer: 'a', quote: '1a, 2 yes' }, 'now')).toEqual({ answerTo: 'd3', answer: 'a', words: '1a, 2 yes' })
+  expect(decisionInput({ id: 'd3', answer: 'a' }, 'now')).toContain('`quote`')
+})

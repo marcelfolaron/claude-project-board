@@ -45,6 +45,8 @@ export function byUrgency(findings: readonly Finding[]): Finding[] {
 export const NOTE_FINDING_SPEC = {
   name: 'note_finding',
   title: 'Note a finding',
+  whenToUse: 'When you notice a bug or problem outside the current task that should be fixed later: note it on the board instead of fixing it now or only mentioning it in chat.',
+  searchHint: 'note bug problem finding for later project board',
   description:
     "Notes a bug or problem you found while working, to fix later, on this session's project board, without stopping the current work. The person sees it in the board's Bugs tab and may turn it into a task. Use it for something outside the current task that should not be lost.",
   inputSchema: {

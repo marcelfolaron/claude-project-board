@@ -64,10 +64,22 @@ export function decisionsFromRows(rows: readonly RowLike[], at: string): NewDeci
   return found
 }
 
-// log_decision's input, checked; a string says what is wrong. With an answer
-// it records a decision the person gave (unconfirmed until they confirm it);
-// without one it asks them an open question.
-export function decisionInput(input: Record<string, unknown>, at: string): NewDecision | string {
+// The person's answer to a decision already in the log, given in chat and
+// recorded by Claude against its id.
+export type DecisionAnswer = { answerTo: string; answer: string; words: string }
+
+// log_decision's input, checked; a string says what is wrong. With `id` it
+// records the person's answer to that entry; with an answer it records a
+// decision the person gave (unconfirmed until they confirm it); without one it
+// asks them an open question.
+export function decisionInput(input: Record<string, unknown>, at: string): NewDecision | DecisionAnswer | string {
+  const answerTo = str(input.id).trim()
+  if (answerTo !== '') {
+    const answer = str(input.answer).trim()
+    const words = str(input.quote).trim()
+    if (answer === '' || words === '') return `To record the person's answer to ${answerTo}, give \`answer\` and their words as \`quote\`, as they wrote them.`
+    return { answerTo, answer, words }
+  }
   const question = str(input.question).trim()
   if (question === '') return 'A decision needs its question.'
   const options: DecisionOption[] = (Array.isArray(input.options) ? input.options.filter(isRecord) : [])
@@ -110,11 +122,15 @@ export function pageOf<T>(list: readonly T[], page: number, size: number): { ite
 export const LOG_DECISION_SPEC = {
   name: 'log_decision',
   title: 'Log a decision',
+  // Loaded in every session, not behind ToolSearch: a deferred tool is a bare
+  // name to the model, and a session asked its decisions in chat instead.
+  isDeferred: false,
   description:
-    "Writes to this session's decision log on the project board, the record of what the person decided. (1) When the person has decided something in plain words, record it: the question, their answer, and their words as `quote`, as they wrote them; it shows as recorded by you until they confirm it. (2) To ask a decision that does not block the current work, leave out `answer`: give the options with their effects and your recommendation; the person answers in the board's Decisions tab and you get a note. Answers given through AskUserQuestion are logged by the board itself: do not log them again. Never log your own choice as the person's.",
+    "The session's decision log on the project board: the record of what the person decided; they see it and answer in the board's Decisions tab. Use it every time you ask the person to decide something, blocking or not, as well as asking in chat: post each question with its options (what each does) and your recommendation, and leave out `answer`. It answers with an id (d3): name the id in your chat question. When the person answers in chat, record it with `id`, their `answer` and their exact words as `quote`. A decision they gave without a posted question: log `question`, `answer` and `quote`. Answers given through AskUserQuestion are logged by the board itself: do not log them again. Never log your own choice as the person's.",
   inputSchema: {
     type: 'object',
     properties: {
+      id: { type: 'string', description: 'The id of a decision in the log, to record the person\'s answer to it.' },
       question: { type: 'string', description: 'The decision, as a question.' },
       options: {
         type: 'array',
@@ -125,6 +141,5 @@ export const LOG_DECISION_SPEC = {
       answer: { type: 'string', description: 'What the person decided; leave out to ask them.' },
       quote: { type: 'string', description: "The person's own words that gave the answer." },
     },
-    required: ['question'],
   },
 } as const

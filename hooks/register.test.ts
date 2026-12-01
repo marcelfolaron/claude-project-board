@@ -603,9 +603,17 @@ test('log_decision asks; the person picks in the pane with words; a recorded one
     result: expect.stringContaining('Logged decision d2 as recorded by you'),
   })
 
+  // A third question, answered in chat: recorded against its id, unconfirmed.
+  await logDecision({ tool: 'mcp__project-board__log_decision', tool_use_id: 'l3', question: 'Weekly restart too?', options: [{ label: 'Yes' }, { label: 'No' }] })
+  expect(await logDecision({ tool: 'mcp__project-board__log_decision', tool_use_id: 'l4', id: 'd3', answer: 'Yes', quote: '2 yes' })).toMatchObject({
+    result: expect.stringContaining("Recorded the person's answer to d3"),
+  })
+  expect((box.storedBoard()?.decisions as Record<string, unknown>[])[2]).toMatchObject({ status: 'decided', answer: 'Yes', words: '2 yes', by: 'claude', isConfirmed: false })
+  expect(await logDecision({ tool: 'mcp__project-board__log_decision', tool_use_id: 'l5', id: 'd9', answer: 'x', quote: 'x' })).toMatchObject({ deny: "No decision d9 stands in this session's log." })
+
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await ui.press({ key: 'tab-decisions' })
-  expect((await ui.find({ key: 'tab-decisions' }))?.text).toContain('?2')
+  expect((await ui.find({ key: 'tab-decisions' }))?.text).toContain('?3')
   await ui.press({ key: 'decision-d1' })
   await ui.input({ key: 'decision-words-d1', text: 'whatever fits', kind: 'change' })
   await ui.press({ key: 'decision-pick-0' })

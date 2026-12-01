@@ -767,12 +767,23 @@ export const register: Register = (on, options) => {
     const at = new Date(await $.clock.now()).toISOString()
     const input = decisionInput(e as unknown as Record<string, unknown>, at)
     if (typeof input === 'string') return { deny: input }
+    if ('answerTo' in input) {
+      const held = (await read($, boardAtom)).decisions.find(d => d.id === input.answerTo)
+      if (!held || held.status === 'withdrawn') return { deny: `No decision ${input.answerTo} stands in this session's log.` }
+      await changeBoard($, b => ({
+        ...b,
+        decisions: b.decisions.map(d =>
+          d.id === input.answerTo ? { ...d, status: 'decided', answer: input.answer, words: input.words, by: 'claude', isConfirmed: false, decidedAt: at } : d,
+        ),
+      }))
+      return { result: `Recorded the person's answer to ${input.answerTo}; it shows unconfirmed until they confirm it in the board.` }
+    }
     const board = await changeBoard($, b => ({ ...b, decisions: appendDecisions(b.decisions, [input]) }))
     const d = board.decisions.at(-1) as Decision
     return {
       result:
         d.status === 'open'
-          ? `Posted decision ${d.id} to the person's decision log as an open question; their answer comes as a board note. Go on with work it does not block.`
+          ? `Posted decision ${d.id} to the person's decision log as an open question. Name ${d.id} when you ask in chat; record their chat answer with id ${d.id}, or their pick in the board comes as a note.`
           : `Logged decision ${d.id} as recorded by you; it shows unconfirmed until the person confirms it in the board.`,
     }
   }).catch(() => ({ deny: 'The project board could not log the decision.' }))
