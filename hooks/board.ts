@@ -17,6 +17,7 @@ export const EMPTY_BOARD: BoardFile = {
   decisions: [],
   plan: null,
   agents: [],
+  isToolsNoteSent: false,
   updatedAt: '',
 }
 
@@ -173,6 +174,7 @@ export function parseBoard(text: string, sessionId: string): BoardFile | null {
         ? { path: b.plan.path, by: b.plan.by === 'person' ? 'person' : 'plan-mode' }
         : null,
     agents: listOf(b.agents, parseAgent),
+    isToolsNoteSent: b.isToolsNoteSent === true,
     updatedAt: isString(b.updatedAt) ? b.updatedAt : '',
   }
 }
@@ -311,6 +313,12 @@ export function definitionText(board: BoardFile, tasks: readonly TaskRow[]): str
   lines.push('A later "Project board change" note says what the person changed.')
   return lines.join('\n')
 }
+
+// Sent once a session: a tool Claude Code first gave a thread as a bare name
+// behind ToolSearch stays so until a compaction or a new thread, so the
+// session would not know what the board's tools are for.
+export const TOOLS_NOTE =
+  "This session's project board gives you two tools. If you see only their names, load them with ToolSearch (select:mcp__project-board__log_decision,mcp__project-board__note_finding). mcp__project-board__log_decision is the session's decision log: every time you ask the person to decide something, blocking or not, post it there too (the question, the options with what each does, your recommendation) and name its id in your chat question; when the person answers in chat, record the answer against that id with their exact words as `quote`. Answers given through AskUserQuestion are logged by the board itself. mcp__project-board__note_finding notes a bug or problem outside the current task, to fix later, without stopping your work."
 
 export function deltaText(changes: readonly PendingChange[]): string {
   return ['Project board change by the person, in the project-board pane:', ...changes.map(c => `- ${c.text}`)].join('\n')

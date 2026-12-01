@@ -120,7 +120,9 @@ Claude as "Note from the project-board plugin, not from the user".
   next message; it does not show as a message in the transcript.
 - **Two tools:** `note_finding` (a bug for later) and `log_decision` (a decision you gave, or a
   question for you). Claude Code lists them as `mcp__project-board__note_finding` and
-  `mcp__project-board__log_decision`.
+  `mcp__project-board__log_decision`. At its first turn with the board, each session gets one note
+  that says what they are for and how to load them: Claude Code keeps the form a tool first had in a
+  conversation (a bare name behind ToolSearch) until a compaction or a new conversation.
 
 Subagents do not get the definition; only the main conversation does.
 

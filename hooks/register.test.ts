@@ -169,9 +169,14 @@ function engine(on: On, tasks: Task[], boardText?: string, opts: { refuseRegiste
     return { result: {} }
   })
 
-  const rows = () => session.appended().map(row => row.message.content.map(b => String((b as { text?: string }).text)).join(''))
+  // The rows the board appended, less the one-time note about its tools (its
+  // own test reads it through allRows).
+  const allRows = () => session.appended().map(row => row.message.content.map(b => String((b as { text?: string }).text)).join(''))
+  const rows = () => allRows().filter(text => !text.startsWith("This session's project board gives you two tools"))
+  // The rows that carried the board's definition.
+  const definitionRows = () => session.appended().filter(row => row.message.content.some(b => String((b as { text?: string }).text).startsWith('Project board of this session')))
   const storedBoard = () => JSON.parse(files.get(BOARD_FILE) ?? 'null') as Record<string, unknown> | null
-  return { agentConvos, agentList, files, write, taskCalls, renames, dropped, session, clock, rows, storedBoard, registers: () => registers, convo, sends, submits, ghViews, ghCalls }
+  return { allRows, definitionRows, agentConvos, agentList, files, write, taskCalls, renames, dropped, session, clock, rows, storedBoard, registers: () => registers, convo, sends, submits, ghViews, ghCalls }
 }
 
 const taskKeys = async (ui: { findAll: (q: { type: string }) => Promise<{ key: string | undefined }[]> }) =>
@@ -329,13 +334,13 @@ test('a turn sends the definition when no row carries it, and never twice', asyn
   expect(box.rows()).toHaveLength(1)
 
   // A compaction dropped it: the next turn sends it again and records the new row.
-  box.dropped.add(String(box.session.appended()[0]?.uuid))
+  box.dropped.add(String(box.definitionRows()[0]?.uuid))
   await $.turn.start({ text: 'after compact', turnId: 't3' })
   expect(box.rows()).toHaveLength(2)
-  expect(box.storedBoard()?.definitionRow).toBe(box.session.appended()[1]?.uuid)
+  expect(box.storedBoard()?.definitionRow).toBe(box.definitionRows()[1]?.uuid)
 
   // A subagent's turn sends nothing.
-  box.dropped.add(String(box.session.appended()[1]?.uuid))
+  box.dropped.add(String(box.definitionRows()[1]?.uuid))
   await $.turn.start({ text: 'sub', turnId: 't4', agentId: 'a1' })
   expect(box.rows()).toHaveLength(2)
 })
@@ -790,5 +795,35 @@ test("a running agent from the engine's list shows as running and takes a messag
   await ui.press({ key: 'refresh-agents' })
   expect((box.storedBoard()?.agents as Record<string, unknown>[])[0]).toMatchObject({ id: 'a2', status: 'ended', isRead: true })
   expect(await ui.find({ key: 'agent-a2' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('at its first turn a session is told once what the board\'s tools are for', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'hi', turnId: 't1' })
+  expect(box.allRows()).toHaveLength(1)
+  expect(box.allRows()[0]).toContain('load them with ToolSearch (select:mcp__project-board__log_decision,mcp__project-board__note_finding)')
+  expect(box.allRows()[0]).toContain('every time you ask the person to decide something')
+  expect(box.storedBoard()?.isToolsNoteSent).toBe(true)
+  await $.turn.start({ text: 'again', turnId: 't2' })
+  expect(box.allRows()).toHaveLength(1)
+})
+
+test('opening the PRs tab reads the subagents first, so a PR a running agent opened since the turn shows', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  const url = 'https://github.com/example-org/example-app/pull/88'
+  box.ghViews.set(url, { url, number: 88, title: 'Late PR', state: 'OPEN', isDraft: false, reviewDecision: '', statusCheckRollup: [], reviews: [] })
+  box.agentList.push({ id: 'a5', description: 'Long worker', type: 'general-purpose', status: 'running' })
+  box.agentConvos.set('a5', [])
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'hi', turnId: 't1' })
+  await box.clock.settle()
+  expect(box.storedBoard()?.prs).toEqual([])
+  // The running agent opens a PR after the turn started.
+  box.agentConvos.get('a5')?.push({ role: 'assistant', uuid: 'a5-r1', text: '', toolUses: [{ tool_use_id: 'b5', tool: 'Bash', input: { command: 'gh pr create' }, text: `${url}\n` }] })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-prs' })
+  expect((await ui.find({ key: 'pr-example-org/example-app-88' }))?.text).toContain('by Long worker')
   await ui.unmount()
 })

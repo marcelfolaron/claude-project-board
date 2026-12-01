@@ -164,6 +164,8 @@ export type BoardFile = {
   decisions: Decision[]
   plan: PlanLink | null
   agents: AgentEntry[]
+  // True once Claude was told, in this session, what the board's tools are for.
+  isToolsNoteSent: boolean
   updatedAt: string
 }
 

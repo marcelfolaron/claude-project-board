@@ -24,6 +24,7 @@ import {
   deltaText,
   dropSent,
   hasTracked,
+  TOOLS_NOTE,
   isBoardEmpty,
   moveGoal,
   moveTask,
@@ -64,7 +65,7 @@ const LOG_DECISION_TOOL = /^mcp__project-board__log_decision$/
 
 // A shape tag changes with every change of the value's form, so a value stored
 // by an earlier load is declined, never read in the new form.
-const boardAtom = atom({ plugin: 'project-board', key: 'board' } as const, EMPTY_BOARD, { shape: 'board-5' })
+const boardAtom = atom({ plugin: 'project-board', key: 'board' } as const, EMPTY_BOARD, { shape: 'board-6' })
 const tasksAtom = atom({ plugin: 'project-board', key: 'tasks' } as const, [] as TaskRow[], { shape: 'tasks-1' })
 const viewAtom = atom({ plugin: 'project-board', key: 'view' } as const, INITIAL_VIEW, { shape: 'view-5' })
 const peersAtom = atom({ plugin: 'project-board', key: 'peers' } as const, [] as Peer[], { shape: 'peers-1' })
@@ -337,6 +338,10 @@ function syncAtTurnStart($: EngineInterface, wereRowsDropped: boolean): Promise<
 }
 
 async function syncNow($: EngineInterface, wereRowsDropped: boolean): Promise<void> {
+  if (!(await read($, boardAtom)).isToolsNoteSent) {
+    const sent = (await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: TOOLS_NOTE }] } })) as { deny?: string }
+    if (sent.deny === undefined) await changeBoard($, b => ({ ...b, isToolsNoteSent: true }))
+  }
   if ((await read($, pendingAtom)).length > 0) {
     await flushNow($)
     return
@@ -832,7 +837,11 @@ async function switchTab($: EngineInterface, tab: View['tab']): Promise<void> {
   if (tab === 'messages') await refreshMessages($)
   if (tab === 'project') await refreshPlan($)
   if (tab === 'agents') await followAgents($, [])
-  if (tab === 'prs') await readPrs($, openPrUrls(await read($, boardAtom)))
+  if (tab === 'prs') {
+    // A subagent may have opened one since the last turn started.
+    await followAgents($, [])
+    await readPrs($, openPrUrls(await read($, boardAtom)))
+  }
 }
 
 // The Messages tab's lists: the rows since the last read, and the sessions
