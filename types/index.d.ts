@@ -272,6 +272,10 @@ declare module 'claude-code' {
       agentDetail: Shaped<AgentDetail | null>
       // The project decision log as last read.
       projectLog: Shaped<ProjectLog | null>
+      // True while the person wants the pane: set when it opens at their ask or
+      // is placed, cleared when they close it by hand. Survives a reload, which
+      // closes every plugin's pane.
+      paneWanted: Shaped<boolean>
     }
   }
 }

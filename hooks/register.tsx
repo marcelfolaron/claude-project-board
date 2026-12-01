@@ -78,6 +78,7 @@ const planTextAtom = atom({ plugin: 'project-board', key: 'planText' } as const,
 const agentRowsAtom = atom({ plugin: 'project-board', key: 'agentRows' } as const, {} as Record<string, string>, { shape: 'agent-rows-1' })
 const agentDetailAtom = atom({ plugin: 'project-board', key: 'agentDetail' } as const, null as AgentDetail | null, { shape: 'agent-detail-1' })
 const projectLogAtom = atom({ plugin: 'project-board', key: 'projectLog' } as const, null as ProjectLog | null, { shape: 'project-log-1' })
+const paneWantedAtom = atom({ plugin: 'project-board', key: 'paneWanted' } as const, false, { shape: 'pane-wanted-1' })
 const rowsSeenAtom = atom({ plugin: 'project-board', key: 'rowsSeen' } as const, null as string | null, { shape: 'rows-seen-1' })
 const pendingAtom = atom({ plugin: 'project-board', key: 'pending' } as const, [] as PendingChange[], {
   shape: 'pending-1',
@@ -1171,6 +1172,25 @@ async function startBoard($: EngineInterface): Promise<boolean> {
   return true
 }
 
+// Opens the pane; true when a surface draws it. A plugin's own open waits
+// undrawn in a narrow terminal (below 144 columns, 110 once asked); one that
+// answers the person's command or prompt is placed at any width.
+async function openPane($: EngineInterface, focus: boolean): Promise<boolean> {
+  const opened = await $.ui.open({ id: PANE, title: TITLE, ...(focus ? { focus: true } : {}) })
+  const isPlaced = (opened as { isPlaced?: boolean }).isPlaced === true
+  if (isPlaced) await update($, paneWantedAtom, () => true)
+  return isPlaced
+}
+
+// At a turn the person started: the pane they had open, gone since (a
+// reload closes every plugin's pane), opens again, at any width.
+async function restorePane($: EngineInterface): Promise<void> {
+  if (!(await read($, paneWantedAtom))) return
+  const panes = await $.ui.panes()
+  if (panes.some(pane => pane.id === PANE && pane.isPlaced)) return
+  await openPane($, false)
+}
+
 export const register: Register = (on, options) => {
   const marker = (options as Record<string, unknown>).codex_marker
   codexMarker = typeof marker === 'string' && marker.trim() !== '' ? marker : DEFAULT_CODEX_MARKER
@@ -1237,7 +1257,7 @@ export const register: Register = (on, options) => {
   }).catch(() => ({ deny: 'The project board could not search the decisions.' }))
 
   on('session.start', async ($, e, next) => {
-    if ((await startBoard($)) && e.isInteractive) void $.ui.open({ id: PANE, title: TITLE })
+    if ((await startBoard($)) && e.isInteractive) run($, openPane($, false), 'Opening the board')
     return next(e)
   }).catch(($, e, next) => next(e))
 
@@ -1248,14 +1268,26 @@ export const register: Register = (on, options) => {
     return next(e)
   }).catch(($, e, next) => next(e))
 
+  // The person closed the pane by hand: it stays closed until they open it.
+  on('ui.close', ($, e, next) => {
+    if (e.id === PANE && e.origin.kind === 'person') run($, update($, paneWantedAtom, () => false), 'Closing the board')
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
   on('command.run', { command: 'board' }, async $ => {
-    await $.ui.open({ id: PANE, title: TITLE, focus: true })
+    await update($, paneWantedAtom, () => true)
+    await openPane($, true)
     await refreshTasks($, true)
     return { text: 'Project board opened.' }
   })
 
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined && (await startBoard($))) {
+      try {
+        await restorePane($)
+      } catch (error) {
+        await showNotice($, `Opening the board again failed: ${errorText(error)}`)
+      }
       let wereRowsDropped = false
       try {
         wereRowsDropped = await scanRows($)

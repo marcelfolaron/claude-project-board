@@ -52,7 +52,11 @@ copy: a change there reaches a session at its next `/reload-plugins` or start, w
 ## Use
 
 - `/board` opens the pane at any width. At session start it opens by itself when the terminal is 144
-  columns or wider.
+  columns or wider (110 once you opened it before): Claude Code places a pane a plugin opens on its
+  own only from that width.
+- `/reload-plugins` closes every plugin's pane. If you had the board open, it opens again at the next
+  message you send (an open that answers your prompt is placed at any width); `/board` brings it back
+  at once. Close it by hand and it stays closed.
 - Tab and the arrow keys move between the controls. Enter presses a button or saves a field. Esc goes
   back to the prompt.
 

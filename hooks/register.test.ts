@@ -87,10 +87,18 @@ function engine(on: On, tasks: Task[], boardText?: string, opts: { refuseRegiste
     registers += 1
     return { value: { command: 'board' } }
   })
-  on('ui.open', () => ({ value: { isPlaced: true } }))
+  // The pane as a surface holds it: `isPlaced` false stands for a reload having
+  // closed it, or a narrow terminal it waits undrawn in.
+  const pane = { isPlaced: true, opens: 0 }
+  on('ui.open', () => {
+    pane.opens += 1
+    pane.isPlaced = true
+    return { value: { isPlaced: true } }
+  })
   on('ui.panes', () => ({
-    value: [{ id: 'project-board', title: 'Board', isShown: true, isFocused: false, isPlaced: true }],
+    value: pane.isPlaced ? [{ id: 'project-board', title: 'Board', isShown: true, isFocused: false, isPlaced: true }] : [],
   }))
+  on('ui.close', () => ({ value: undefined }))
   on('command.run', (_, e) => {
     renames.push(String(e.args))
     return { text: `Session renamed to: ${e.args}` }
@@ -202,7 +210,7 @@ function engine(on: On, tasks: Task[], boardText?: string, opts: { refuseRegiste
   // The rows that carried the board's definition.
   const definitionRows = () => session.appended().filter(row => row.message.content.some(b => String((b as { text?: string }).text).startsWith('Project board of this session')))
   const storedBoard = () => JSON.parse(files.get(BOARD_FILE) ?? 'null') as Record<string, unknown> | null
-  return { store, putStore, storeHooks, allRows, definitionRows, agentConvos, agentList, files, write, taskCalls, renames, dropped, session, clock, rows, storedBoard, registers: () => registers, convo, sends, submits, ghViews, ghCalls }
+  return { pane, store, putStore, storeHooks, allRows, definitionRows, agentConvos, agentList, files, write, taskCalls, renames, dropped, session, clock, rows, storedBoard, registers: () => registers, convo, sends, submits, ghViews, ghCalls }
 }
 
 const taskKeys = async (ui: { findAll: (q: { type: string }) => Promise<{ key: string | undefined }[]> }) =>
@@ -1118,4 +1126,28 @@ test('search_decisions finds project decisions too, marked with the project and 
   expect(await search({ tool: 'mcp__project-board__search_decisions', tool_use_id: 's1', query: 'project p1' })).toMatchObject({
     result: '1 decision holds "project p1":\n- p1 [project repo, pinned; decided; written by the person; 2026-12-01] Project p1? → Yes p1',
   })
+})
+
+// The kit raises no pane close, so "closed by hand stays closed" (the ui.close
+// hook) is not covered here.
+test('the pane the person had open comes back at their next turn after a reload closed it', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: false })
+  await $.command.run({ command: 'board', args: '' } as never)
+  expect(box.pane.opens).toBe(1)
+  // A reload closed it.
+  box.pane.isPlaced = false
+  await $.turn.start({ text: 'hi', turnId: 't1' })
+  expect(box.pane.opens).toBe(2)
+  // Placed: nothing to do.
+  await $.turn.start({ text: 'again', turnId: 't2' })
+  expect(box.pane.opens).toBe(2)
+})
+
+test('a pane the person never opened is not opened at a turn', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: false })
+  box.pane.isPlaced = false
+  await $.turn.start({ text: 'hi', turnId: 't1' })
+  expect(box.pane.opens).toBe(0)
 })
