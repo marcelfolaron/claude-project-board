@@ -101,6 +101,13 @@ copy: a change there reaches a session at its next `/reload-plugins` or start, w
   like. Write a decision in yourself with "Add". The decided list shows one page at a time, as many
   as fit the pane.
 
+  Below the session's log is the **project log**: one per repository (worktrees share it), shared by
+  every session of it. "→ Project log" moves a decision you made or confirmed there; "Add" writes one
+  in. Pin a project decision and Claude gets it in every session of the project, at each one's next
+  turn, and again after a compaction; unpinning or withdrawing it reaches them the same way. Other
+  project decisions reach Claude only through `search_decisions`. The log lives in the plugin's
+  store under `~/.claude/plugins/store/`, shared by every account that shares `plugins`.
+
   ![The Decisions tab: decisions Claude recorded, waiting for a confirm, and a decided one](docs/screenshots/decisions.png)
 
 
@@ -130,8 +137,9 @@ Claude as "Note from the project-board plugin, not from the user".
   reopen, withdraw or write in the Decisions tab goes at once, and an idle session starts a turn to
   read it (one turn for a quick run of presses); a running turn reads it at its next step.
 - **Three tools:** `note_finding` (a bug for later), `log_decision` (a decision you gave, or a
-  question for you) and `search_decisions` (looks up the session's decision log before Claude asks you
-  something; every result says its status and who it is from). Claude Code lists them as `mcp__project-board__note_finding` and
+  question for you) and `search_decisions` (looks up the session's and the project's decision logs
+  before Claude asks you something; every result says its status, who it is from and, for a project
+  decision, whether it is pinned). Claude Code lists them as `mcp__project-board__note_finding` and
   `mcp__project-board__log_decision`. At its first turn with the board, each session gets one note
   that says what they are for and how to load them: Claude Code keeps the form a tool first had in a
   conversation (a bare name behind ToolSearch) until a compaction or a new conversation.
@@ -166,6 +174,7 @@ Fixed values in the code (`hooks/register.tsx`, `hooks/messages.ts`); change the
 | Message text kept | the first 500 characters; the whole message stays in the conversation |
 | PR status read | every 3 min while the PRs tab shows, when the tab opens, and on Refresh; merged and closed PRs are not read again |
 | Decision log | one per session; the log is the record; the decided list is paged to what fits the pane |
+| Project log | one per repository; only pinned decisions go to Claude, the rest through search |
 | Idle nudge | after 10 minutes idle with open tasks (option `idle_nudge_minutes`), once per set of open tasks |
 
 ## Known limits
