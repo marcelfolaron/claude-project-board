@@ -882,3 +882,17 @@ test('idle_nudge_minutes 0 turns the nudge off', { options: { idle_nudge_minutes
   await box.clock.advance(60 * MINUTE)
   expect(box.submits).toEqual([])
 })
+
+test('a new idle period waits the full time again: busy in between starts the wait over', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.session.state({ status: 'idle' })
+  await box.clock.advance(5 * MINUTE)
+  await $.session.state({ status: 'busy' })
+  await $.session.state({ status: 'idle' })
+  // 11 minutes after the first idle, 6 into the second: no nudge yet.
+  await box.clock.advance(6 * MINUTE)
+  expect(box.submits).toEqual([])
+  await box.clock.advance(4 * MINUTE)
+  expect(box.submits).toHaveLength(1)
+})
