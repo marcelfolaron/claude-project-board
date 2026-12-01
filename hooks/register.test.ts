@@ -736,6 +736,15 @@ const AGENT_PR = 'https://github.com/example-org/example-app/pull/77'
 test("a subagent's gh pr create puts its PR on the board as the agent's; the Subagents tab shows its goal and report", async ($, on) => {
   const box = engine(on, TASK_LIST)
   box.ghViews.set(AGENT_PR, { url: AGENT_PR, number: 77, title: 'Worker PR', state: 'OPEN', isDraft: false, reviewDecision: '', statusCheckRollup: [], reviews: [] })
+  // History at the first read: an old finished agent is recorded, not read.
+  box.convo.push({ role: 'assistant', uuid: 'r0', text: '', toolUses: [{ tool_use_id: 'c0', tool: 'Agent', input: { description: 'Old work', prompt: 'x' }, agentId: 'a0', text: 'done' }] })
+  box.agentConvos.set('a0', [{ role: 'assistant', uuid: 'a0-r1', text: '', toolUses: [{ tool_use_id: 'b0', tool: 'Bash', input: { command: 'gh pr create' }, text: 'https://github.com/example-org/example-app/pull/1\n' }] }])
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'first', turnId: 't0' })
+  await box.clock.settle()
+  expect((box.storedBoard()?.agents as Record<string, unknown>[])[0]).toMatchObject({ id: 'a0', description: 'Old work', isRead: true })
+  expect(box.storedBoard()?.prs).toEqual([])
+
   box.convo.push({
     role: 'assistant',
     uuid: 'r1',
@@ -743,12 +752,11 @@ test("a subagent's gh pr create puts its PR on the board as the agent's; the Sub
     toolUses: [{ tool_use_id: 'c1', tool: 'Agent', input: { description: 'Fix the pull', prompt: 'Fix the pull and open a PR', subagent_type: 'general-purpose', model: 'opus' }, agentId: 'a1', text: 'Opened #77' }],
   })
   box.agentConvos.set('a1', [{ role: 'assistant', uuid: 'a1-r1', text: '', toolUses: [{ tool_use_id: 'b1', tool: 'Bash', input: { command: 'gh pr create --fill' }, text: `${AGENT_PR}\n` }] }])
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await $.turn.start({ text: 'hi', turnId: 't1' })
   await box.clock.settle()
 
   expect((box.storedBoard()?.prs as Record<string, unknown>[])[0]).toMatchObject({ url: AGENT_PR, agentId: 'a1', title: 'Worker PR', state: 'OPEN' })
-  expect((box.storedBoard()?.agents as Record<string, unknown>[])[0]).toMatchObject({ id: 'a1', description: 'Fix the pull', status: 'completed', model: 'opus', isRead: true })
+  expect((box.storedBoard()?.agents as Record<string, unknown>[])[1]).toMatchObject({ id: 'a1', description: 'Fix the pull', status: 'completed', model: 'opus', isRead: true })
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await ui.press({ key: 'tab-prs' })
@@ -756,6 +764,7 @@ test("a subagent's gh pr create puts its PR on the board as the agent's; the Sub
   await ui.press({ key: 'tab-agents' })
   await ui.press({ key: 'toggle-finished-agents' })
   expect((await ui.find({ key: 'agent-a1' }))?.text).toContain('1 PR')
+  expect((await ui.find({ key: 'agent-a0' }))?.text).toContain('Old work')
   await ui.press({ key: 'agent-a1' })
   expect((await ui.find({ type: 'Text', text: /#77 Worker PR/ }))?.text).toBe('#77 Worker PR')
   expect(await ui.find({ type: 'Markdown', text: /Fix the pull and open a PR/ })).toBeDefined()

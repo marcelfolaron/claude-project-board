@@ -256,7 +256,11 @@ async function scanNow($: EngineInterface): Promise<boolean> {
     await loadPlan($)
   }
   // The subagents are read after the turn has started, never ahead of it.
-  run($, followAgents($, agentsFromRows(rows as RowLike[], '', at)), 'Reading the subagents')
+  // Agents the first read finds are history: recorded from their calls, not
+  // read (a lead session holds hundreds of MB of finished agents'
+  // conversations); one the engine still lists as live is followed.
+  const spawned = agentsFromRows(rows as RowLike[], '', at)
+  run($, followAgents($, seen === null ? spawned.map(a => ({ ...a, isRead: true })) : spawned), 'Reading the subagents')
   const prs = prsFromRows(rows as RowLike[], new Set(held.prs.map(pr => pr.url)))
   if (prs.length > 0) {
     await changeBoard($, b => ({ ...b, prs: [...b.prs, ...prs.filter(n => !b.prs.some(pr => pr.url === n.url))] }))
@@ -752,7 +756,14 @@ async function followNow($: EngineInterface, found: readonly AgentEntry[]): Prom
   const listed = new Set(live.map(info => info.id))
   let board = await changeBoard($, b => {
     const agents = mergeAgents(mergeAgents(b.agents, found), live.map(info => fromLive(info, at)))
-    return { ...b, agents: isListed ? agents.map(a => (isLive(a.status) && !listed.has(a.id) ? { ...a, status: 'ended' } : a)) : agents }
+    if (!isListed) return { ...b, agents }
+    return {
+      ...b,
+      agents: agents.map(a => {
+        if (listed.has(a.id) && isLive(a.status)) return { ...a, isRead: false }
+        return isLive(a.status) && !listed.has(a.id) ? { ...a, status: 'ended' } : a
+      }),
+    }
   })
   const anchors = { ...(await read($, agentRowsAtom)) }
   const known = new Set(board.prs.map(pr => pr.url))
