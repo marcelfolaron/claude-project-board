@@ -896,3 +896,16 @@ test('a new idle period waits the full time again: busy in between starts the wa
   await box.clock.advance(4 * MINUTE)
   expect(box.submits).toHaveLength(1)
 })
+
+test("search_decisions answers from the session's log; an empty query is refused", async ($, on) => {
+  const at = '2026-12-01T10:00:00.000Z'
+  const decisions = [{ id: 'd1', sourceId: '', question: 'Decision log scope?', options: [], recommendation: '', status: 'decided', answer: 'Per project', words: '', by: 'question', isConfirmed: true, at, decidedAt: at }]
+  engine(on, TASK_LIST, JSON.stringify(board({ decisions })))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const search = $.tool.run as unknown as (input: Record<string, unknown>) => Promise<unknown>
+  expect(await search({ tool: 'mcp__project-board__search_decisions', tool_use_id: 's1', query: 'scope' })).toMatchObject({
+    result: "1 decision in this session's log holds \"scope\":\n- d1 [decided; the person's answer to a question; 2026-12-01] Decision log scope? → Per project",
+  })
+  expect(await search({ tool: 'mcp__project-board__search_decisions', tool_use_id: 's2', query: 'deploy' })).toMatchObject({ result: expect.stringContaining('No decision') })
+  expect(await search({ tool: 'mcp__project-board__search_decisions', tool_use_id: 's3', query: ' ' })).toMatchObject({ deny: 'Give the words to search for.' })
+})

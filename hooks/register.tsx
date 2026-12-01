@@ -40,7 +40,7 @@ import {
 import type { Move } from './board'
 import { agentCall, agentsFromRows, fromLive, isLive, mergeAgents } from './agents'
 import type { LiveAgent } from './agents'
-import { LOG_DECISION_SPEC, appendDecisions, decisionInput, decisionsFromRows } from './decisions'
+import { LOG_DECISION_SPEC, SEARCH_DECISIONS_SPEC, appendDecisions, decisionInput, decisionResultLine, decisionsFromRows, searchDecisions } from './decisions'
 import { NOTE_FINDING_SPEC, findingInput, findingTask, isSeverity, newFindingId } from './findings'
 import { clip, messagesFromRows, peersFromListing, replyTarget } from './messages'
 import type { RowLike } from './messages'
@@ -64,6 +64,7 @@ const PR_REFRESH_MS = 180_000
 // pattern: the generated tool types list it only once it is registered).
 const NOTE_FINDING_TOOL = /^mcp__project-board__note_finding$/
 const LOG_DECISION_TOOL = /^mcp__project-board__log_decision$/
+const SEARCH_DECISIONS_TOOL = /^mcp__project-board__search_decisions$/
 
 // A shape tag changes with every change of the value's form, so a value stored
 // by an earlier load is declined, never read in the new form.
@@ -961,7 +962,7 @@ async function startBoard($: EngineInterface): Promise<boolean> {
       return false
     }
   }
-  for (const spec of [NOTE_FINDING_SPEC, LOG_DECISION_SPEC]) {
+  for (const spec of [NOTE_FINDING_SPEC, LOG_DECISION_SPEC, SEARCH_DECISIONS_SPEC]) {
     if (registeredTools.has(spec.name)) continue
     try {
       await $.tool.register(spec)
@@ -1038,6 +1039,16 @@ export const register: Register = (on, options) => {
           : `Logged decision ${d.id} as recorded by you; it shows unconfirmed until the person confirms it in the board.`,
     }
   }).catch(() => ({ deny: 'The project board could not log the decision.' }))
+
+  // Claude's search_decisions: the matching entries of the session's log.
+  on('tool.run', { tool: SEARCH_DECISIONS_TOOL }, async ($, e) => {
+    const query = String((e as unknown as Record<string, unknown>).query ?? '').trim()
+    if (query === '') return { deny: 'Give the words to search for.' }
+    const found = searchDecisions((await read($, boardAtom)).decisions, query)
+    if (found.length === 0) return { result: `No decision in this session's log holds every word of ${JSON.stringify(query)}.` }
+    const head = found.length === 1 ? `1 decision in this session's log holds` : `${found.length} decisions in this session's log hold`
+    return { result: [`${head} ${JSON.stringify(query)}:`, ...found.map(decisionResultLine)].join('\n') }
+  }).catch(() => ({ deny: 'The project board could not search the decisions.' }))
 
   on('session.start', async ($, e, next) => {
     if ((await startBoard($)) && e.isInteractive) void $.ui.open({ id: PANE, title: TITLE })

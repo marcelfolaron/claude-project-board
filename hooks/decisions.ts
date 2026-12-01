@@ -143,3 +143,48 @@ export const LOG_DECISION_SPEC = {
     },
   },
 } as const
+
+// The decisions whose question, answer, words or options hold every word of
+// the query (any case), in log order; withdrawn ones too, labelled.
+export function searchDecisions(log: readonly Decision[], query: string): Decision[] {
+  const words = query
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(w => w !== '')
+  if (words.length === 0) return []
+  return log.filter(d => {
+    const text = [d.question, d.answer, d.words, d.recommendation, ...d.options.flatMap(o => [o.label, o.effect])].join('\n').toLowerCase()
+    return words.every(w => text.includes(w))
+  })
+}
+
+const STATUS_WORDS: Record<Decision['status'], string> = { open: 'open, waits for the person', decided: 'decided', withdrawn: 'withdrawn, no longer stands' }
+
+const BY_WORDS: Record<Decision['by'], string> = {
+  question: "the person's answer to a question",
+  claude: 'recorded by Claude',
+  person: 'written by the person',
+}
+
+// One search result as Claude reads it: what it is, who it is from, where it stands.
+export function decisionResultLine(d: Decision): string {
+  const status = d.by === 'claude' && d.status === 'decided' && !d.isConfirmed ? 'decided, not yet confirmed by the person' : STATUS_WORDS[d.status]
+  const when = (d.decidedAt !== '' ? d.decidedAt : d.at).slice(0, 10)
+  const what = d.status === 'open' ? `${d.question} (options: ${d.options.map(o => o.label).join('; ')})` : d.question !== '' ? `${d.question} → ${d.answer}` : d.answer
+  return `- ${d.id} [${status}; ${BY_WORDS[d.by]}; ${when}] ${what}${d.words !== '' && d.words !== d.answer ? `. Their words: ${JSON.stringify(d.words)}` : ''}`
+}
+
+export const SEARCH_DECISIONS_SPEC = {
+  name: 'search_decisions',
+  title: 'Search decisions',
+  // Loaded in every session: a new tool's first form in a conversation is the
+  // one it keeps, and Claude must know it exists before it asks the person.
+  isDeferred: false,
+  description:
+    "Searches this session's decision log on the project board: what the person decided, open questions to them, decisions Claude recorded that they have not confirmed. Before you ask the person to decide something, search for it: they may have decided it already. Every word of the query must appear. Each result says its status and who it is from.",
+  inputSchema: {
+    type: 'object',
+    properties: { query: { type: 'string', description: 'Words the decision holds, such as "decision log scope".' } },
+    required: ['query'],
+  },
+} as const

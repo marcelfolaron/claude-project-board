@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { appendDecisions, decisionInput, decisionsFromRows, pageOf } from './decisions'
+import { appendDecisions, decisionInput, decisionResultLine, decisionsFromRows, pageOf, searchDecisions } from './decisions'
 
 const asked = {
   role: 'assistant' as const,
@@ -63,4 +63,23 @@ test('a page is held inside the pages there are', async () => {
 test("log_decision with an id records the person's chat answer to that entry, with their words", async () => {
   expect(decisionInput({ id: 'd3', answer: 'a', quote: '1a, 2 yes' }, 'now')).toEqual({ answerTo: 'd3', answer: 'a', words: '1a, 2 yes' })
   expect(decisionInput({ id: 'd3', answer: 'a' }, 'now')).toContain('`quote`')
+})
+
+test('search: every word, any case, over question, answer, words and options; each result says where it stands', async () => {
+  const at = '2026-12-01T10:00:00.000Z'
+  const base = { sourceId: '', options: [], recommendation: '', words: '', isConfirmed: true, at, decidedAt: at }
+  const log = [
+    { ...base, id: 'd1', question: 'Decision log scope?', answer: 'Per project', status: 'decided' as const, by: 'question' as const },
+    { ...base, id: 'd2', question: 'Page size?', answer: 'Fit the pane', status: 'decided' as const, by: 'claude' as const, isConfirmed: false, words: 'make it pageable' },
+    { ...base, id: 'd3', question: 'Weekly restart?', answer: '', status: 'open' as const, by: 'claude' as const, options: [{ label: 'Yes', effect: 'covers unused papers' }, { label: 'No', effect: '' }], decidedAt: '' },
+    { ...base, id: 'd4', question: 'Old log scope?', answer: 'Per session', status: 'withdrawn' as const, by: 'person' as const },
+  ]
+  expect(searchDecisions(log, 'LOG scope').map(d => d.id)).toEqual(['d1', 'd4'])
+  expect(searchDecisions(log, 'unused papers').map(d => d.id)).toEqual(['d3'])
+  expect(searchDecisions(log, 'pageable').map(d => d.id)).toEqual(['d2'])
+  expect(searchDecisions(log, '   ')).toEqual([])
+  expect(decisionResultLine(log[0]!)).toBe("- d1 [decided; the person's answer to a question; 2026-12-01] Decision log scope? → Per project")
+  expect(decisionResultLine(log[1]!)).toContain('[decided, not yet confirmed by the person; recorded by Claude;')
+  expect(decisionResultLine(log[2]!)).toContain('[open, waits for the person;')
+  expect(decisionResultLine(log[3]!)).toContain('[withdrawn, no longer stands;')
 })

@@ -127,8 +127,9 @@ Claude as "Note from the project-board plugin, not from the user".
   decision you made, an edit of the plan (Claude is told to read the plan again).
 - **When:** a note waits for the session's next model request. In an idle session it goes with your
   next message; it does not show as a message in the transcript.
-- **Two tools:** `note_finding` (a bug for later) and `log_decision` (a decision you gave, or a
-  question for you). Claude Code lists them as `mcp__project-board__note_finding` and
+- **Three tools:** `note_finding` (a bug for later), `log_decision` (a decision you gave, or a
+  question for you) and `search_decisions` (looks up the session's decision log before Claude asks you
+  something; every result says its status and who it is from). Claude Code lists them as `mcp__project-board__note_finding` and
   `mcp__project-board__log_decision`. At its first turn with the board, each session gets one note
   that says what they are for and how to load them: Claude Code keeps the form a tool first had in a
   conversation (a bare name behind ToolSearch) until a compaction or a new conversation.
