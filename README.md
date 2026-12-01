@@ -1,0 +1,168 @@
+# project-board
+
+A Claude Code mod that adds a **Board** pane beside the transcript. In it you see and edit every task
+of the session, keep a project definition for the session that Claude reads, and follow the session's
+messages with other sessions, its pull requests, the bugs it found and the decisions you made.
+
+Everything on the board is per session: each session has its own board.
+
+## Prerequisites
+
+| What | Why the board needs it | How to set or check it | Without it |
+| --- | --- | --- | --- |
+| Claude Code with mods (plugins with a hooks module) | The board is a mod | Built and tested on Claude Code 2.1.332 and 2.1.333. The mods API is early access and can change between releases. | The plugin does not load. |
+| **The task tools turned on** | The Tasks tab shows and edits the session's tasks through the engine's own `TaskCreate` and `TaskUpdate` | In `~/.claude/settings.json`: `"env": { "CLAUDE_CODE_ENABLE_TODO_TOOLS": "1" }`, set before the session starts. Claude Code leaves the task tools out on Opus 4.8, Sonnet 5, Fable 5 and newer models unless this is set (Claude Code changelog). | Claude makes no tasks, the Tasks tab stays empty, and "Add" shows the engine's refusal at the top of the pane. |
+| The fullscreen terminal interface | The pane docks as a sidebar at the right of the transcript | In `~/.claude/settings.json`: `"tui": "fullscreen"`. The terminal must be 110 columns or wider for the pane to dock. | The pane shows above the prompt instead of beside the transcript. |
+| GitHub CLI `gh`, logged in | The PRs tab reads each PR's status with `gh pr view` | `gh auth status`. `gh` runs in the session's folder, so a bare PR number names a PR of that folder's repository. | Each PR shows "⚠ last read failed"; its detail view gives the reason. |
+| Sessions that can message each other | The Messages tab | Sessions on this machine reach each other. A session started with `--restricted` (or `CLAUDE_CODE_RESTRICTED=1`) opens no messaging socket, so no other session can message it. Cloud sessions and sessions on another computer are reachable only with Remote Control on. | The Messages tab has nothing to show. |
+
+Optional, for the PRs tab: a code review bot whose reviews start with a fixed line (default
+`## Codex review`, see Options). The tab shows the `### ` line of the newest such review.
+
+The board calls the engine's `TaskCreate`, `TaskUpdate` and `ListAgents` tools itself. The Claude Code
+docs for `$.tool.call` say that where the `cc-plugin-sec-default` policy plugin is seated, a
+person's mod is refused "until that call is allowed". On the machine the board was built on, with
+that policy plugin seated, these calls went through with no permission rule added. If they are
+refused on yours, the pane shows "refused" and the reason at the top.
+
+## Install
+
+In a Claude Code session, at the user scope:
+
+```
+/plugin install project-board --marketplace marcelfolaron/claude-project-board
+```
+
+Or from a shell:
+
+```sh
+claude plugin marketplace add marcelfolaron/claude-project-board
+claude plugin install project-board@project-board
+```
+
+A running session loads it after `/reload-plugins`; a new session loads it at start. Then type
+`/board`.
+
+To run your own changes, install from a local clone instead: `claude plugin marketplace add
+<path to the clone>`. The plugin's source is `./`, so sessions then read that folder itself, not a
+copy: a change there reaches a session at its next `/reload-plugins` or start, with no reinstall.
+
+## Use
+
+- `/board` opens the pane at any width. At session start it opens by itself when the terminal is 144
+  columns or wider.
+- Tab and the arrow keys move between the controls. Enter presses a button or saves a field. Esc goes
+  back to the prompt.
+
+## The tabs
+
+- **Tasks.** Every task of the session, not only the few rows the engine shows above the prompt. Tasks
+  in progress come first, then pending tasks in your order; done tasks fold under a count. Select a
+  task to edit its title, description and status, to move it (Top, Up, Down) or to delete it. Type in
+  "Add" to make a task. The board changes tasks only through the engine's `TaskCreate` and
+  `TaskUpdate`, so the engine's own list stays correct.
+- **Project.** Name, background and goals of the session. When you save the name, the board also
+  renames the session (`/rename`).
+- **Messages.** Messages between this session and other sessions: whom this session waits on (a
+  session it wrote to that has not answered since), the inbox, and what it sent. Mark a message
+  handled, reply, write to a session that ListAgents lists, or press "Ask Claude to handle": that
+  sends your own prompt, which names the sender and the time but holds none of the other session's
+  words. The board reads messages from the conversation's own rows at each turn start and when the tab
+  opens; it never holds or takes a delivery. Messages from before the board first ran are logged as
+  handled.
+- **PRs.** The pull requests this session opened (the URL a `gh pr create` printed) and any you add by
+  URL, `owner/repo#12` or number. Each shows its state, draft, checks (passed, failed, pending), review
+  decision and the review bot's verdict line.
+- **Bugs.** Findings noted for later. Claude notes them with its `note_finding` tool without stopping
+  its work; you add them by hand. Edit one, make it a task, or dismiss it.
+- **Decisions.** The session's decision log, the record of what you decided. Your answers to Claude's
+  questions (AskUserQuestion) are logged by themselves. Claude logs a decision you gave in plain words
+  with its `log_decision` tool, quoting you; it stays "to confirm" until you confirm it. Claude can
+  also post a question that does not block its work: you pick an option, with words of your own if you
+  like. Write a decision in yourself with "Add". The decided list shows one page at a time, as many
+  as fit the pane.
+
+## What Claude gets
+
+The board reaches Claude only as notes it adds to the conversation (`$.session.append`), shown to
+Claude as "Note from the project-board plugin, not from the user".
+
+- **The definition:** the name, background, goals and task order you set, your standing decisions,
+  and, under a separate label, what the board tracked from the conversation (whom the session waits
+  on, open findings, open or unconfirmed decisions). It is sent at the first turn after you set
+  something on the Project tab, and again at the next turn when a compaction removed it.
+- **Change notes:** what you change in the pane goes as one note, 3 s after your last change: a new
+  task, a description with its full text, a new background, a reply you sent, a PR you added, a
+  decision you made.
+- **When:** a note waits for the session's next model request. In an idle session it goes with your
+  next message; it does not show as a message in the transcript.
+- **Two tools:** `note_finding` (a bug for later) and `log_decision` (a decision you gave, or a
+  question for you). Claude Code lists them as `mcp__project-board__note_finding` and
+  `mcp__project-board__log_decision`.
+
+Subagents do not get the definition; only the main conversation does.
+
+## Options
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `codex_marker` | `## Codex review` | The PRs tab shows the `### ` line of the newest review whose text starts with this. |
+
+## Files
+
+- Tasks: `<CLAUDE_CONFIG_DIR>/tasks/<session id>/<id>.json`, the engine's files; the board only reads
+  them.
+- Board: `<CLAUDE_CONFIG_DIR>/plugins/data/project-board/<session id>.json`, one file per session: the
+  definition, messages, PRs, findings and the decision log. A resumed session, also under another
+  account that shares `plugins`, gets the same board. A session moved to the background gets a new
+  session id and so a new board.
+
+## Limits
+
+Fixed values in the code (`hooks/register.tsx`, `hooks/messages.ts`); change them there.
+
+| Limit | Value |
+| --- | --- |
+| Wait before pane changes go to Claude | 3 s after the last change |
+| Task folder read | every 5 s while the pane is open |
+| Done tasks shown | all, folded under a count |
+| Message text kept | the first 500 characters; the whole message stays in the conversation |
+| PR status read | every 3 min while the PRs tab shows, when the tab opens, and on Refresh; merged and closed PRs are not read again |
+| Decision log | one per session; the log is the record; the decided list is paged to what fits the pane |
+
+## Known limits
+
+- With the `cc-plugin-sec-default` policy plugin, a person's mod gets no prompt or compaction hooks.
+  So the board checks for a removed definition at the start of each turn only. If a compaction happens
+  in the middle of a long turn, Claude does not have the definition again until the next turn starts.
+- The engine's own short task list above the prompt does not change; the pane is a second view.
+- ListAgents lists only the sessions of the account the session runs under.
+- What Claude saw when it happened (whom the session waits on, open findings, the decision log) goes
+  to Claude with the definition only after the rows the board read are gone, as after a compaction.
+- Questions answered before the session's last compaction are no longer in the conversation, so the
+  decision log cannot take them in.
+
+## Develop
+
+The installed copy reads this folder, so work happens in a git worktree that only one session loads:
+
+```sh
+git worktree add -b <branch> ~/Source/project-board-wt/<name> main
+claude --plugin-dir ~/Source/project-board-wt/<name>      # or link it into a session's mods folder
+```
+
+Do not run `/reload-plugins` in that session while the installed copy is also enabled: both have the
+same name. Before each commit, all three must exit 0:
+
+```sh
+tsc -p <folder>                      # once the engine has written .claude-plugin/types/
+claude plugin validate <folder>
+claude plugin test <folder>
+```
+
+To release: raise `version` in `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json`,
+fast-forward `main` to the branch, tag `v<version>`, then run `/reload-plugins` in each session. A
+stored `$.state` value changes its `shape` tag whenever its form changes, so a value an earlier load
+stored is declined, never read in the new form.
+
+The engine writes the API types into `.claude-plugin/types/` when it loads the mod (git ignores them).

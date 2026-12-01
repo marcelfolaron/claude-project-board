@@ -1,0 +1,24 @@
+{
+  "name": "project-board",
+  "version": "0.2.1",
+  "description": "A sidebar pane for the session: every task (edit, reorder, add, delete), a project definition Claude reads again after each compaction, messages with other sessions, the session's PRs, findings for later, and its decision log",
+  "author": {
+    "name": "Marcel Folaron"
+  },
+  "license": "MIT",
+  "keywords": [
+    "tasks",
+    "project",
+    "pane",
+    "sidebar"
+  ],
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "codex_marker": {
+      "type": "string",
+      "title": "Codex review marker",
+      "description": "The PRs tab shows the `### ` line of the newest review whose text starts with this.",
+      "default": "## Codex review"
+    }
+  }
+}

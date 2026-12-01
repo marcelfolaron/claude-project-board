@@ -1,0 +1,902 @@
+// project-board: a pane with every task of the session and a per-session
+// project definition (name, background, goals) that Claude reads.
+//
+// Claude gets the board only as rows `$.session.append` adds: the full
+// definition at the first turn that has one and again when a compaction has
+// dropped the row that carried it (checked at each main `turn.start`, the one
+// per-turn hook sec-default leaves a person's mod), and one note per burst of
+// changes the person makes in the pane. The prompt and compaction hooks are
+// not used: sec-default skips them for a person's mod.
+//
+// Messages between sessions are read from the conversation's own rows at each
+// turn start (the rows since the last one read), never from a delivery hook:
+// the board only logs them, and no hook of it sits on a delivery or a tool.
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface, Register, Timer } from 'claude-code'
+
+import type { BoardFile, Decision, Finding, MessageEntry, PendingChange, Peer, PrEntry, TaskRow, TaskStatus, View } from '../types'
+import {
+  EMPTY_BOARD,
+  INITIAL_VIEW,
+  firstLine,
+  addChange,
+  definitionText,
+  deltaText,
+  dropSent,
+  hasTracked,
+  isBoardEmpty,
+  moveGoal,
+  moveTask,
+  newGoalId,
+  openOrder,
+  orderedTasks,
+  parseBoard,
+  placeInGroup,
+  quote,
+} from './board'
+import type { Move } from './board'
+import { LOG_DECISION_SPEC, appendDecisions, decisionInput, decisionsFromRows } from './decisions'
+import { NOTE_FINDING_SPEC, findingInput, findingTask, isSeverity, newFindingId } from './findings'
+import { clip, messagesFromRows, peersFromListing, replyTarget } from './messages'
+import type { RowLike } from './messages'
+import { boardPane } from './pane'
+import type { PaneActions } from './pane'
+import { DEFAULT_CODEX_MARKER, PR_VIEW_FIELDS, applyPrView, isOpenPr, newPr, prTarget, prsFromRows } from './prs'
+import { STATUS_LABEL, folderSignature, isTaskFileName, parseTaskFile, sameRows } from './tasks'
+
+const PANE = 'project-board'
+const TITLE = 'Board'
+// Pane changes wait 3 s after the last one, then reach
+// Claude as one note.
+const DELTA_DEBOUNCE_MS = 3000
+// The task folder is read every 5 s while the pane is open.
+const TASK_POLL_MS = 5000
+// PR status is read every 3 min while the PRs tab shows,
+// and when the person presses Refresh.
+const PR_REFRESH_MS = 180_000
+// The tool `$.tool.register` adds, as the model and the hooks name it (a
+// pattern: the generated tool types list it only once it is registered).
+const NOTE_FINDING_TOOL = /^mcp__project-board__note_finding$/
+const LOG_DECISION_TOOL = /^mcp__project-board__log_decision$/
+
+// A shape tag changes with every change of the value's form, so a value stored
+// by an earlier load is declined, never read in the new form.
+const boardAtom = atom({ plugin: 'project-board', key: 'board' } as const, EMPTY_BOARD, { shape: 'board-3' })
+const tasksAtom = atom({ plugin: 'project-board', key: 'tasks' } as const, [] as TaskRow[], { shape: 'tasks-1' })
+const viewAtom = atom({ plugin: 'project-board', key: 'view' } as const, INITIAL_VIEW, { shape: 'view-3' })
+const peersAtom = atom({ plugin: 'project-board', key: 'peers' } as const, [] as Peer[], { shape: 'peers-1' })
+const rowsSeenAtom = atom({ plugin: 'project-board', key: 'rowsSeen' } as const, null as string | null, { shape: 'rows-seen-1' })
+const pendingAtom = atom({ plugin: 'project-board', key: 'pending' } as const, [] as PendingChange[], {
+  shape: 'pending-1',
+})
+
+// Module values start over at a reload. Drafts are what the person typed in a
+// field and has not submitted: kept here, not in $.state, so typing redraws
+// nothing; a reload may lose them.
+const drafts = new Map<string, string>()
+let flushTimer: Timer | undefined
+let folderSeen = ''
+// Board file writes run one at a time, each writing what the atom holds then,
+// so a slower write can never put an older board over a newer one.
+let boardWrites: Promise<void> = Promise.resolve()
+// What goes to Claude runs one at a time too: a timer's flush and a turn's
+// check never both send the definition.
+let sending: Promise<void> = Promise.resolve()
+// Reads of the conversation's rows run one at a time: two at once would log a
+// message twice.
+let scanning: Promise<boolean> = Promise.resolve(false)
+// False when the board file holds something this version does not read: the
+// mod then never writes over it.
+let canWrite = true
+// The line a Codex review starts with (the `codex_marker` option).
+let codexMarker = DEFAULT_CODEX_MARKER
+// One PR read pass at a time; a pass asked for while one runs is skipped.
+let isReadingPrs = false
+
+type TaskFields = { subject?: string; description?: string; status?: TaskStatus | 'deleted' }
+
+const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error))
+
+// Where this session's files are. The board file sits beside the engine's own
+// plugin data, so every account that shares `plugins` shares it.
+async function where($: EngineInterface) {
+  const home = (await $.env.get('HOME')) ?? ''
+  const configDir = (await $.env.get('CLAUDE_CONFIG_DIR')) ?? `${home}/.claude`
+  const sessionId: string = await $.session.id()
+  return {
+    sessionId,
+    boardFile: `${configDir}/plugins/data/project-board/${sessionId}.json`,
+    tasksDir: `${configDir}/tasks/${sessionId}`,
+  }
+}
+
+function oneAtATime(work: () => Promise<void>): Promise<void> {
+  const next = sending.then(work)
+  sending = next.catch(() => undefined)
+  return next
+}
+
+async function showNotice($: EngineInterface, notice: string): Promise<void> {
+  const view = await read($, viewAtom)
+  if (view.notice !== notice) await update($, viewAtom, v => ({ ...v, notice }))
+}
+
+// The board file is the truth; the atom is what the pane draws and the hooks
+// change. Read once per load.
+async function loadBoard($: EngineInterface): Promise<void> {
+  const { sessionId, boardFile } = await where($)
+  let stored: BoardFile | null = null
+  canWrite = true
+  if (await $.fs.exists(boardFile)) {
+    stored = parseBoard(String(await $.fs.read(boardFile)), sessionId)
+    if (stored === null) {
+      canWrite = false
+      const warning = `Board changes are not saved: the board file is not a board this version reads, and it is left as it is: ${boardFile}`
+      await update($, viewAtom, v => ({ ...v, warning }))
+    }
+  }
+  if (canWrite && (await read($, viewAtom)).warning !== '') {
+    await update($, viewAtom, v => ({ ...v, warning: '' }))
+  }
+  const held = await read($, boardAtom)
+  const board = stored ?? (held.sessionId === sessionId ? held : { ...EMPTY_BOARD, sessionId })
+  await update($, boardAtom, () => board)
+}
+
+// Every change of the board goes through here: the atom, then the file.
+async function changeBoard($: EngineInterface, change: (board: BoardFile) => BoardFile): Promise<BoardFile> {
+  const updatedAt = new Date(await $.clock.now()).toISOString()
+  const board = await update($, boardAtom, b => ({ ...change(b), updatedAt }))
+  if (canWrite) {
+    const writing = boardWrites.then(() => writeBoardFile($))
+    boardWrites = writing.catch(() => undefined)
+    await writing
+  }
+  return board
+}
+
+async function writeBoardFile($: EngineInterface): Promise<void> {
+  const { boardFile } = await where($)
+  const board = await read($, boardAtom)
+  await $.fs.write(boardFile, `${JSON.stringify(board, null, 2)}\n`)
+}
+
+// Reads the task folder again when a file in it changed (or when forced) and
+// writes the atom only when the rows differ, so an idle poll redraws nothing.
+async function refreshTasks($: EngineInterface, force: boolean): Promise<void> {
+  const { tasksDir } = await where($)
+  const entries = (await $.fs.exists(tasksDir)) ? await $.fs.list(tasksDir) : []
+  const signature = folderSignature(entries)
+  if (!force && signature === folderSeen) return
+  const rows: TaskRow[] = []
+  let isWhole = true
+  for (const entry of entries) {
+    if (entry.kind !== 'file' || !isTaskFileName(entry.name)) continue
+    let text: string
+    try {
+      text = String(await $.fs.read(`${tasksDir}/${entry.name}`))
+    } catch {
+      // Gone between the listing and the read, or not readable now: read the
+      // folder again at the next poll rather than calling the task deleted.
+      isWhole = false
+      continue
+    }
+    const row = parseTaskFile(text)
+    if (row) rows.push(row)
+  }
+  folderSeen = isWhole ? signature : ''
+  rows.sort((a, b) => Number(a.id) - Number(b.id) || a.id.localeCompare(b.id))
+  if (!sameRows(await read($, tasksAtom), rows)) await update($, tasksAtom, () => rows)
+}
+
+async function pollTasks($: EngineInterface): Promise<void> {
+  try {
+    const panes = await $.ui.panes()
+    if (!panes.some(pane => pane.id === PANE && pane.isPlaced)) return
+    await refreshTasks($, false)
+  } catch (error) {
+    await showNotice($, `Reading the tasks failed: ${errorText(error)}`)
+  }
+}
+
+// Whether the row that carried the definition is still in the conversation:
+// `after` answers deny for a row a compaction dropped (and for none at all).
+async function definitionIsLive($: EngineInterface, board: BoardFile): Promise<boolean> {
+  if (board.definitionRow === null) return false
+  // Measured 2026-12-01: 13 ms for 503 rows, so it runs at every main turn.
+  const rows = await $.session.messages({ after: board.definitionRow })
+  return Array.isArray(rows)
+}
+
+// Reads the rows added since the last read and logs the messages they hold.
+// The first read takes the newest the engine gives (its own cap); what it finds
+// is history from before the board ran, logged as handled so no old send shows
+// as waiting. A read whose anchor is gone (a compaction, a rewind) starts again
+// there. True when the anchor was gone: what Claude was told may be gone too.
+function scanRows($: EngineInterface): Promise<boolean> {
+  const next = scanning.then(() => scanNow($))
+  scanning = next.catch(() => false)
+  return next
+}
+
+async function scanNow($: EngineInterface): Promise<boolean> {
+  const seen = await read($, rowsSeenAtom)
+  let rows = seen === null ? await $.session.messages({ last: 4096 }) : await $.session.messages({ after: seen })
+  let wasDropped = false
+  if (!Array.isArray(rows)) {
+    wasDropped = true
+    rows = await $.session.messages({ last: 4096 })
+    if (!Array.isArray(rows)) return wasDropped
+  }
+  const newest = rows.at(-1)?.uuid
+  if (newest !== undefined && newest !== seen) await update($, rowsSeenAtom, () => newest)
+  const at = new Date(await $.clock.now()).toISOString()
+  const held = await read($, boardAtom)
+  const found = messagesFromRows(rows as RowLike[], new Set(held.messages.map(m => m.id)), at)
+  const fresh = seen === null ? found.map(m => ({ ...m, isHandled: true })) : found
+  if (fresh.length > 0) await changeBoard($, b => ({ ...b, messages: [...b.messages, ...fresh.filter(f => !b.messages.some(m => m.id === f.id))] }))
+  const asked = decisionsFromRows(rows as RowLike[], at)
+  if (asked.some(d => !held.decisions.some(x => x.sourceId === d.sourceId))) {
+    await changeBoard($, b => ({ ...b, decisions: appendDecisions(b.decisions, asked) }))
+  }
+  const prs = prsFromRows(rows as RowLike[], new Set(held.prs.map(pr => pr.url)))
+  if (prs.length > 0) {
+    await changeBoard($, b => ({ ...b, prs: [...b.prs, ...prs.filter(n => !b.prs.some(pr => pr.url === n.url))] }))
+    // gh runs after the turn has started, never ahead of it.
+    void readPrs($, prs.map(pr => pr.url)).catch((error: unknown) => showNotice($, `Reading the PRs failed: ${errorText(error)}`))
+  }
+  return wasDropped
+}
+
+async function sendDefinition($: EngineInterface, board: BoardFile): Promise<boolean> {
+  const tasks = await read($, tasksAtom)
+  const sent = (await $.session.append({
+    message: { type: 'user', content: [{ type: 'text', text: definitionText(board, tasks) }] },
+  })) as { uuid?: string; deny?: string }
+  if (sent.deny !== undefined || sent.uuid === undefined) {
+    await showNotice($, `Claude was not sent the board: ${sent.deny ?? 'the append answered no row id'}`)
+    return false
+  }
+  const definitionRow = sent.uuid
+  await changeBoard($, b => ({ ...b, definitionRow }))
+  return true
+}
+
+// Sends what the person changed. Where Claude holds no live definition and the
+// board has one, the definition goes first and the board's own changes, which
+// it states, are not repeated.
+function flushChanges($: EngineInterface): Promise<void> {
+  flushTimer?.cancel()
+  flushTimer = undefined
+  return oneAtATime(() => flushNow($))
+}
+
+async function flushNow($: EngineInterface): Promise<void> {
+  const changes = await read($, pendingAtom)
+  if (changes.length === 0) return
+  const board = await read($, boardAtom)
+  let toSend = changes
+  if (!isBoardEmpty(board) && !(await definitionIsLive($, board))) {
+    if (!(await sendDefinition($, board))) return
+    toSend = changes.filter(c => !c.key.startsWith('board:'))
+  }
+  if (toSend.length > 0) {
+    const sent = (await $.session.append({
+      message: { type: 'user', content: [{ type: 'text', text: deltaText(toSend) }] },
+    })) as { deny?: string }
+    if (sent.deny !== undefined) {
+      await showNotice($, `Claude was not sent the board change: ${sent.deny}`)
+      return
+    }
+  }
+  await update($, pendingAtom, list => dropSent(list, changes))
+}
+
+function scheduleFlush($: EngineInterface): void {
+  flushTimer?.cancel()
+  flushTimer = $.clock.after(DELTA_DEBOUNCE_MS, () => {
+    void flushChanges($).catch((error: unknown) => showNotice($, `Sending the board change failed: ${errorText(error)}`))
+  })
+}
+
+async function queueChange($: EngineInterface, change: PendingChange): Promise<void> {
+  await update($, pendingAtom, list => addChange(list, change))
+  scheduleFlush($)
+}
+
+// At each main turn: changes still waiting go now; else the definition goes
+// again when no row in the conversation carries it. A board with nothing the
+// person set but what it tracks (whom the session waits on, open findings)
+// sends it only once the rows read before were gone, as after a compaction.
+function syncAtTurnStart($: EngineInterface, wereRowsDropped: boolean): Promise<void> {
+  flushTimer?.cancel()
+  flushTimer = undefined
+  return oneAtATime(() => syncNow($, wereRowsDropped))
+}
+
+async function syncNow($: EngineInterface, wereRowsDropped: boolean): Promise<void> {
+  if ((await read($, pendingAtom)).length > 0) {
+    await flushNow($)
+    return
+  }
+  const board = await read($, boardAtom)
+  const needsDefinition = !isBoardEmpty(board) || (hasTracked(board) && (wereRowsDropped || board.definitionRow !== null))
+  if (!needsDefinition) return
+  if (!(await definitionIsLive($, board))) await sendDefinition($, board)
+}
+
+// The answer of a task call the pane made: true when it went through; a
+// refusal or failure is shown at the top of the pane.
+async function settled($: EngineInterface, ran: { deny?: string; isError?: boolean; text?: string }, what: string): Promise<boolean> {
+  const failure = ran.deny !== undefined ? `refused: ${ran.deny}` : ran.isError === true ? `failed: ${ran.text ?? ''}` : ''
+  await showNotice($, failure === '' ? '' : `${what} ${failure}`)
+  return failure === ''
+}
+
+async function addTask($: EngineInterface, subject: string): Promise<void> {
+  const text = subject.trim()
+  if (text === '') return
+  const ran = await $.tool.call({ tool: 'TaskCreate', subject: text, description: '' })
+  if (!(await settled($, ran, 'Adding the task'))) return
+  drafts.delete('add-task')
+  const id = (ran.result as { task?: { id?: string } } | undefined)?.task?.id ?? '?'
+  await refreshTasks($, true)
+  await queueChange($, { key: `task:${id}:new`, text: `added task #${id}: ${quote(text)}` })
+}
+
+async function editTask(
+  $: EngineInterface,
+  id: string,
+  fields: TaskFields,
+  change: PendingChange,
+  draftKey: string | null,
+): Promise<boolean> {
+  const ran = await $.tool.call({ tool: 'TaskUpdate', taskId: id, ...fields })
+  if (!(await settled($, ran, `Task #${id}`))) return false
+  if (draftKey !== null) drafts.delete(draftKey)
+  await refreshTasks($, true)
+  await queueChange($, change)
+  return true
+}
+
+async function setSubject($: EngineInterface, id: string, subject: string): Promise<void> {
+  const text = subject.trim()
+  if (text === '') {
+    await showNotice($, 'A task needs a title.')
+    return
+  }
+  await editTask($, id, { subject: text }, { key: `task:${id}:subject`, text: `task #${id} renamed to ${quote(text)}` }, `subject-${id}`)
+}
+
+async function setDescription($: EngineInterface, id: string, description: string): Promise<void> {
+  const text = description.trim()
+  const change = { key: `task:${id}:description`, text: text === '' ? `task #${id} description cleared` : `task #${id} description now:\n${text}` }
+  await editTask($, id, { description }, change, `desc-${id}`)
+}
+
+async function setStatus($: EngineInterface, id: string, status: TaskStatus): Promise<void> {
+  const change = { key: `task:${id}:status`, text: `task #${id} set to ${STATUS_LABEL[status].toLowerCase()}` }
+  await editTask($, id, { status }, change, null)
+}
+
+async function deleteTask($: EngineInterface, id: string): Promise<void> {
+  const task = (await read($, tasksAtom)).find(t => t.id === id)
+  const change = { key: `task:${id}:deleted`, text: `deleted task #${id}${task ? ` (${quote(task.subject)})` : ''}` }
+  await update($, viewAtom, v => ({ ...v, taskId: null, confirmDelete: null }))
+  if (!(await editTask($, id, { status: 'deleted' }, change, null))) return
+  await changeBoard($, b => ({ ...b, order: b.order.filter(one => one !== id) }))
+}
+
+async function reorderTask($: EngineInterface, id: string, how: Move): Promise<void> {
+  const tasks = await read($, tasksAtom)
+  const board = await changeBoard($, b => ({ ...b, order: moveTask(tasks, b.order, id, how) }))
+  await queueChange($, { key: 'board:order', text: `task order now (top first): ${openOrder(tasks, board.order).join(', ')}` })
+}
+
+async function setName($: EngineInterface, name: string): Promise<void> {
+  const text = name.trim()
+  await changeBoard($, b => ({ ...b, name: text }))
+  drafts.delete('name')
+  await queueChange($, { key: 'board:name', text: text === '' ? 'session name cleared' : `session name set to ${quote(text)}` })
+  if (text === '') return
+  try {
+    await $.command.run({ command: 'rename', args: text })
+  } catch (error) {
+    await showNotice($, `Renaming the session failed: ${errorText(error)}`)
+  }
+}
+
+async function setBackground($: EngineInterface, background: string): Promise<void> {
+  const text = background.trim()
+  await changeBoard($, b => ({ ...b, background: text }))
+  drafts.delete('background')
+  await queueChange($, { key: 'board:background', text: text === '' ? 'background cleared' : `background set to: ${quote(text)}` })
+}
+
+// Goal changes coalesce into one line that states the goals as they are now.
+async function changeGoals($: EngineInterface, change: (board: BoardFile) => BoardFile): Promise<void> {
+  const board = await changeBoard($, change)
+  const list = board.goals.map(g => `[${g.isDone ? 'x' : ' '}] ${g.text}`).join('; ')
+  await queueChange($, { key: 'board:goals', text: board.goals.length === 0 ? 'all goals removed' : `goals now: ${list}` })
+}
+
+async function addGoal($: EngineInterface, text: string): Promise<void> {
+  const goal = text.trim()
+  if (goal === '') return
+  drafts.delete('add-goal')
+  await changeGoals($, b => ({ ...b, goals: [...b.goals, { id: newGoalId(b.goals), text: goal, isDone: false }] }))
+}
+
+async function setGoalText($: EngineInterface, id: string, text: string): Promise<void> {
+  const goal = text.trim()
+  if (goal === '') {
+    await showNotice($, 'A goal needs words; Delete removes it.')
+    return
+  }
+  drafts.delete(`goal-text-${id}`)
+  await changeGoals($, b => ({ ...b, goals: b.goals.map(g => (g.id === id ? { ...g, text: goal } : g)) }))
+}
+
+async function toggleGoal($: EngineInterface, id: string): Promise<void> {
+  await changeGoals($, b => ({ ...b, goals: b.goals.map(g => (g.id === id ? { ...g, isDone: !g.isDone } : g)) }))
+}
+
+async function reorderGoal($: EngineInterface, id: string, how: Move): Promise<void> {
+  await changeGoals($, b => ({ ...b, goals: moveGoal(b.goals, id, how) }))
+}
+
+async function deleteGoal($: EngineInterface, id: string): Promise<void> {
+  await update($, viewAtom, v => ({ ...v, goalId: null }))
+  await changeGoals($, b => ({ ...b, goals: b.goals.filter(g => g.id !== id) }))
+}
+
+// One PR as `gh pr view` gives it (run in the session's folder, so a bare
+// number names a PR of the repository there), or why it could not be read.
+async function viewPr($: EngineInterface, target: string): Promise<{ json: unknown } | { error: string }> {
+  try {
+    const ran = await $.process.run(['gh', 'pr', 'view', target, '--json', PR_VIEW_FIELDS])
+    if (ran.exitCode !== 0) return { error: firstLine(ran.stderr.trim()) || `gh exited with ${ran.exitCode}` }
+    return { json: JSON.parse(ran.stdout) as unknown }
+  } catch (error) {
+    return { error: errorText(error) }
+  }
+}
+
+async function readPr($: EngineInterface, url: string): Promise<void> {
+  const viewed = await viewPr($, url)
+  const checkedAt = new Date(await $.clock.now()).toISOString()
+  await changeBoard($, b => ({
+    ...b,
+    prs: b.prs.map(pr => (pr.url !== url ? pr : 'error' in viewed ? { ...pr, error: viewed.error, checkedAt } : applyPrView(pr, viewed.json, codexMarker, checkedAt))),
+  }))
+}
+
+// Reads the PRs named, one after another; a pass asked for while one runs is
+// left out (the running one reads them).
+async function readPrs($: EngineInterface, urls: readonly string[]): Promise<void> {
+  if (isReadingPrs) return
+  isReadingPrs = true
+  try {
+    for (const url of urls) await readPr($, url)
+  } finally {
+    isReadingPrs = false
+  }
+}
+
+const openPrUrls = (board: BoardFile): string[] => board.prs.filter(isOpenPr).map(pr => pr.url)
+
+async function readShownPrs($: EngineInterface): Promise<void> {
+  try {
+    const view = await read($, viewAtom)
+    const panes = await $.ui.panes()
+    if (view.tab !== 'prs' || !panes.some(pane => pane.id === PANE && pane.isPlaced)) return
+    await readPrs($, openPrUrls(await read($, boardAtom)))
+  } catch (error) {
+    await showNotice($, `Reading the PRs failed: ${errorText(error)}`)
+  }
+}
+
+async function addPr($: EngineInterface, text: string): Promise<void> {
+  const target = prTarget(text)
+  if (target === null) {
+    await showNotice($, `Not a PR: ${quote(text.trim())}. Give its URL, owner/repo#12 or its number.`)
+    return
+  }
+  const viewed = await viewPr($, target)
+  if ('error' in viewed) {
+    await showNotice($, `PR ${target} could not be read: ${viewed.error}`)
+    return
+  }
+  const checkedAt = new Date(await $.clock.now()).toISOString()
+  const pr: PrEntry = applyPrView(newPr(target, '', 0), viewed.json, codexMarker, checkedAt)
+  drafts.delete('add-pr')
+  if ((await read($, boardAtom)).prs.some(x => x.url === pr.url)) {
+    await showNotice($, `PR ${pr.url} is on the board already.`)
+    return
+  }
+  await changeBoard($, b => ({ ...b, prs: [...b.prs, pr] }))
+  await showNotice($, '')
+  await queueChange($, { key: `pr:${pr.url}`, text: `the person added PR ${pr.url} (${quote(pr.title)}) to the board` })
+}
+
+async function removePr($: EngineInterface, url: string): Promise<void> {
+  await update($, viewAtom, v => ({ ...v, prUrl: null }))
+  await changeBoard($, b => ({ ...b, prs: b.prs.filter(pr => pr.url !== url) }))
+  await queueChange($, { key: `pr:${url}`, text: `the person stopped tracking PR ${url} on the board` })
+}
+
+async function changeFinding($: EngineInterface, id: string, change: (f: Finding) => Finding): Promise<Finding | undefined> {
+  const board = await changeBoard($, b => ({ ...b, findings: b.findings.map(f => (f.id === id ? change(f) : f)) }))
+  return board.findings.find(f => f.id === id)
+}
+
+async function addFinding($: EngineInterface, title: string, by: Finding['by'], fields: Partial<Finding> = {}): Promise<Finding> {
+  const at = new Date(await $.clock.now()).toISOString()
+  const board = await changeBoard($, b => {
+    const f: Finding = { id: newFindingId(b.findings), title, detail: '', location: '', severity: 'medium', status: 'open', taskId: null, by, at, ...fields }
+    return { ...b, findings: [...b.findings, f] }
+  })
+  return board.findings.at(-1) as Finding
+}
+
+async function addFindingFromPane($: EngineInterface, text: string): Promise<void> {
+  const title = text.trim()
+  if (title === '') return
+  drafts.delete('add-finding')
+  const f = await addFinding($, title, 'person')
+  await queueChange($, { key: `finding:${f.id}:new`, text: `the person noted finding ${f.id} (${f.severity}): ${quote(f.title)}` })
+}
+
+async function setFinding($: EngineInterface, id: string, field: 'title' | 'detail' | 'location' | 'severity', value: string): Promise<void> {
+  const text = value.trim()
+  if (field === 'title' && text === '') {
+    await showNotice($, 'A finding needs a title; Dismiss takes it off the list.')
+    return
+  }
+  if (field === 'severity' && !isSeverity(text)) return
+  drafts.delete(`finding-${field}-${id}`)
+  await changeFinding($, id, f => ({ ...f, [field]: text }))
+  await queueChange($, { key: `finding:${id}:${field}`, text: `the person set finding ${id} ${field === 'location' ? 'place' : field} to ${quote(text)}` })
+}
+
+async function findingToTask($: EngineInterface, id: string): Promise<void> {
+  const f = (await read($, boardAtom)).findings.find(x => x.id === id)
+  if (!f || f.status !== 'open') return
+  const task = findingTask(f)
+  const ran = await $.tool.call({ tool: 'TaskCreate', subject: task.subject, description: task.description })
+  if (!(await settled($, ran, 'Making the task'))) return
+  const taskId = (ran.result as { task?: { id?: string } } | undefined)?.task?.id ?? null
+  await changeFinding($, id, x => ({ ...x, status: 'tasked', taskId }))
+  await refreshTasks($, true)
+  await queueChange($, { key: `finding:${id}:status`, text: `the person made finding ${id} task #${taskId ?? '?'}: ${quote(f.title)}` })
+}
+
+async function toggleFinding($: EngineInterface, id: string): Promise<void> {
+  const f = await changeFinding($, id, x => (x.status === 'open' ? { ...x, status: 'dismissed' } : { ...x, status: 'open', taskId: null }))
+  if (!f) return
+  const text = f.status === 'open' ? `the person reopened finding ${id}: ${quote(f.title)}` : `the person dismissed finding ${id}: ${quote(f.title)}`
+  await queueChange($, { key: `finding:${id}:status`, text })
+}
+
+async function changeDecision($: EngineInterface, id: string, change: (d: Decision) => Decision): Promise<Decision | undefined> {
+  const board = await changeBoard($, b => ({ ...b, decisions: b.decisions.map(d => (d.id === id ? change(d) : d)) }))
+  return board.decisions.find(d => d.id === id)
+}
+
+const decisionText = (d: Decision): string => (d.question !== '' ? `${quote(d.question)} → ${quote(d.answer)}` : quote(d.answer))
+
+// The person writes a decision straight into the log.
+async function addDecision($: EngineInterface, text: string): Promise<void> {
+  const answer = text.trim()
+  if (answer === '') return
+  drafts.delete('add-decision')
+  const at = new Date(await $.clock.now()).toISOString()
+  const fresh = { sourceId: '', question: '', options: [], recommendation: '', status: 'decided' as const, answer, words: answer, by: 'person' as const, isConfirmed: true, at, decidedAt: at }
+  const board = await changeBoard($, b => ({ ...b, decisions: appendDecisions(b.decisions, [fresh]) }))
+  const d = board.decisions.at(-1) as Decision
+  await queueChange($, { key: `decision:${d.id}`, text: `the person logged decision ${d.id}: ${quote(answer)}` })
+}
+
+// The person answers an open question: an option, or words of their own.
+async function decide($: EngineInterface, id: string, answer: string, words: string): Promise<void> {
+  const text = answer.trim()
+  if (text === '') return
+  drafts.delete(`decision-words-${id}`)
+  const decidedAt = new Date(await $.clock.now()).toISOString()
+  const d = await changeDecision($, id, x => ({ ...x, status: 'decided', answer: text, words: words.trim(), isConfirmed: true, decidedAt }))
+  if (!d) return
+  await update($, viewAtom, v => ({ ...v, decisionId: null }))
+  const said = d.words !== '' && d.words !== d.answer ? `. Their words: ${quote(d.words)}` : ''
+  await queueChange($, { key: `decision:${id}`, text: `the person decided ${id}: ${decisionText(d)}${said}` })
+}
+
+async function confirmDecision($: EngineInterface, id: string): Promise<void> {
+  const d = await changeDecision($, id, x => ({ ...x, isConfirmed: true }))
+  if (d) await queueChange($, { key: `decision:${id}`, text: `the person confirmed decision ${id}: ${decisionText(d)}` })
+}
+
+// Decide again: back to an open question with the same options.
+async function reopenDecision($: EngineInterface, id: string): Promise<void> {
+  const d = await changeDecision($, id, x => ({ ...x, status: 'open', answer: '', words: '', decidedAt: '' }))
+  if (d) await queueChange($, { key: `decision:${id}`, text: `the person reopened decision ${id}: ${quote(d.question !== '' ? d.question : d.id)}; it is open again` })
+}
+
+async function withdrawDecision($: EngineInterface, id: string): Promise<void> {
+  await update($, viewAtom, v => ({ ...v, decisionId: null }))
+  const d = await changeDecision($, id, x => ({ ...x, status: 'withdrawn' }))
+  if (d) await queueChange($, { key: `decision:${id}`, text: `the person withdrew decision ${id}: ${decisionText(d)}; it no longer stands` })
+}
+
+// A tab shows its list; the Messages tab reads what is new as it opens, and
+// the PRs tab reads the open PRs. Each tab starts with its folds closed.
+async function switchTab($: EngineInterface, tab: View['tab']): Promise<void> {
+  await update($, viewAtom, v => ({ ...v, tab, taskId: null, goalId: null, messageId: null, composeTo: null, prUrl: null, findingId: null, decisionId: null, decisionPage: 0, showHandled: false, confirmDelete: null }))
+  if (tab === 'messages') await refreshMessages($)
+  if (tab === 'prs') await readPrs($, openPrUrls(await read($, boardAtom)))
+}
+
+// The Messages tab's lists: the rows since the last read, and the sessions
+// ListAgents lists now.
+async function refreshMessages($: EngineInterface): Promise<void> {
+  await scanRows($)
+  const ran = await $.tool.call({ tool: 'ListAgents' })
+  if (!(await settled($, ran, 'Listing the sessions'))) return
+  const peers = peersFromListing(ran.result)
+  await update($, peersAtom, () => peers)
+}
+
+async function changeMessage($: EngineInterface, id: string, change: (entry: MessageEntry) => MessageEntry): Promise<void> {
+  await changeBoard($, b => ({ ...b, messages: b.messages.map(m => (m.id === id ? change(m) : m)) }))
+}
+
+// Sends the person's words to another session and logs them; Claude is told
+// what the person sent, in the next note.
+async function sendFromPane($: EngineInterface, to: string, peer: string, text: string, draftKey: string): Promise<void> {
+  const words = text.trim()
+  if (words === '') return
+  const sent = await $.session.send({ to, text: words })
+  if (!sent.isDelivered) {
+    await showNotice($, `The message to ${peer} was not sent: ${sent.reason}`)
+    return
+  }
+  drafts.delete(draftKey)
+  const now = await $.clock.now()
+  const address = /^(uds|bridge):/.test(to) ? to : ''
+  const entry: MessageEntry = { id: `pane-${now}`, dir: 'out', peer, address, text: clip(words), at: new Date(now).toISOString(), isHandled: false }
+  await changeBoard($, b => ({ ...b, messages: [...b.messages, entry] }))
+  await update($, viewAtom, v => ({ ...v, composeTo: null }))
+  await showNotice($, '')
+  await queueChange($, { key: `message:${entry.id}`, text: `the person sent ${peer} a message from the pane:\n${words}` })
+}
+
+async function replyTo($: EngineInterface, id: string, text: string): Promise<void> {
+  const entry = (await read($, boardAtom)).messages.find(m => m.id === id)
+  if (entry) await sendFromPane($, replyTarget(entry), entry.peer, text, `reply-${id}`)
+}
+
+// The person's own prompt: their instruction and where the message is, never
+// the other session's words, which reach Claude only as that session's message.
+async function askClaude($: EngineInterface, id: string): Promise<void> {
+  const entry = (await read($, boardAtom)).messages.find(m => m.id === id)
+  if (!entry) return
+  const text = `Handle the message ${entry.peer} sent this session (the board saw it ${entry.at}); it is earlier in this conversation.`
+  const submitted = await $.prompt.submit({ text, consent: 'Pressed "Ask Claude to handle" in the board pane' })
+  if ('drop' in submitted && submitted.drop !== undefined) {
+    await showNotice($, `The prompt was not sent: ${String(submitted.drop)}`)
+    return
+  }
+  await changeMessage($, id, m => ({ ...m, isHandled: true }))
+}
+
+// A pane handler runs after the drawing returned: a failure it does not catch
+// reaches nobody, so each one ends here.
+function run($: EngineInterface, work: Promise<unknown>, what: string): void {
+  void work.catch((error: unknown) => showNotice($, `${what} failed: ${errorText(error)}`))
+}
+
+async function refreshAfterTaskTool($: EngineInterface): Promise<void> {
+  try {
+    await refreshTasks($, true)
+  } catch (error) {
+    await showNotice($, `Reading the tasks failed: ${errorText(error)}`)
+  }
+}
+
+let isCommandRegistered = false
+// The tools registered in this load, by name: each one tried on its own.
+const registeredTools = new Set<string>()
+let isBoardStarted = false
+
+// Registers `/board`, then loads the board and starts the poll, once per load.
+// A process that holds no session refuses the register ("no session is bound
+// in this process": the terminal a session left for the background still
+// reloads the mod). Nothing else works there either, so the board waits, and
+// the next turn or client attach tries again. True once the board runs.
+async function startBoard($: EngineInterface): Promise<boolean> {
+  if (!isCommandRegistered) {
+    try {
+      await $.command.register({ name: 'board', description: 'Open the project board: tasks, name, background, goals' })
+      isCommandRegistered = true
+    } catch {
+      return false
+    }
+  }
+  for (const spec of [NOTE_FINDING_SPEC, LOG_DECISION_SPEC]) {
+    if (registeredTools.has(spec.name)) continue
+    try {
+      await $.tool.register(spec)
+      registeredTools.add(spec.name)
+    } catch {
+      // The command went through, so this is no unbound session: the tool
+      // stays away for this load, and the board runs without it.
+    }
+  }
+  if (isBoardStarted) return true
+  isBoardStarted = true
+  try {
+    await loadBoard($)
+    await refreshTasks($, true)
+  } catch (error) {
+    await showNotice($, `Loading the board failed: ${errorText(error)}`)
+  }
+  if ((await read($, pendingAtom)).length > 0) scheduleFlush($)
+  $.clock.every(TASK_POLL_MS, () => {
+    void pollTasks($)
+  })
+  $.clock.every(PR_REFRESH_MS, () => {
+    void readShownPrs($)
+  })
+  return true
+}
+
+export const register: Register = (on, options) => {
+  const marker = (options as Record<string, unknown>).codex_marker
+  codexMarker = typeof marker === 'string' && marker.trim() !== '' ? marker : DEFAULT_CODEX_MARKER
+
+  // Claude's note_finding: the finding goes on the board; Claude is told its id.
+  on('tool.run', { tool: NOTE_FINDING_TOOL }, async ($, e) => {
+    const input = findingInput(e as unknown as Record<string, unknown>)
+    if (typeof input === 'string') return { deny: input }
+    const f = await addFinding($, input.title, 'claude', { detail: input.detail, location: input.location, severity: input.severity })
+    return { result: `Noted finding ${f.id} (${f.severity}) on the project board: ${f.title}` }
+  }).catch(() => ({ deny: 'The project board could not note the finding.' }))
+
+  // Claude's log_decision: a decision the person gave (unconfirmed until they
+  // confirm it) or an open question for them; Claude is told its id.
+  on('tool.run', { tool: LOG_DECISION_TOOL }, async ($, e) => {
+    const at = new Date(await $.clock.now()).toISOString()
+    const input = decisionInput(e as unknown as Record<string, unknown>, at)
+    if (typeof input === 'string') return { deny: input }
+    const board = await changeBoard($, b => ({ ...b, decisions: appendDecisions(b.decisions, [input]) }))
+    const d = board.decisions.at(-1) as Decision
+    return {
+      result:
+        d.status === 'open'
+          ? `Posted decision ${d.id} to the person's decision log as an open question; their answer comes as a board note. Go on with work it does not block.`
+          : `Logged decision ${d.id} as recorded by you; it shows unconfirmed until the person confirms it in the board.`,
+    }
+  }).catch(() => ({ deny: 'The project board could not log the decision.' }))
+
+  on('session.start', async ($, e, next) => {
+    if ((await startBoard($)) && e.isInteractive) void $.ui.open({ id: PANE, title: TITLE })
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // A client joined (a terminal attached to a background session, a phone):
+  // the session may be bound only now.
+  on('session.attach', async ($, e, next) => {
+    await startBoard($)
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  on('command.run', { command: 'board' }, async $ => {
+    await $.ui.open({ id: PANE, title: TITLE, focus: true })
+    await refreshTasks($, true)
+    return { text: 'Project board opened.' }
+  })
+
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId === undefined && (await startBoard($))) {
+      let wereRowsDropped = false
+      try {
+        wereRowsDropped = await scanRows($)
+      } catch (error) {
+        await showNotice($, `Reading the messages failed: ${errorText(error)}`)
+      }
+      try {
+        await syncAtTurnStart($, wereRowsDropped)
+      } catch (error) {
+        await showNotice($, `Sending the board to Claude failed: ${errorText(error)}`)
+      }
+    }
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // Claude's own task calls: the list shows them at once instead of at the
+  // next poll. Observe only.
+  on('tool.call', { tool: 'TaskCreate' }, async ($, e, next) => {
+    const ran = await next(e)
+    void refreshAfterTaskTool($)
+    return ran
+  }).catch(($, e, next) => next(e))
+
+  on('tool.call', { tool: 'TaskUpdate' }, async ($, e, next) => {
+    const ran = await next(e)
+    void refreshAfterTaskTool($)
+    return ran
+  }).catch(($, e, next) => next(e))
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const E = $.ui.resolve(e)
+    const board = await read($, boardAtom)
+    const tasks = await read($, tasksAtom)
+    const view = await read($, viewAtom)
+    const act: PaneActions = {
+      draft: (key, text) => {
+        drafts.set(key, text)
+      },
+      tab: tab => run($, switchTab($, tab), 'Switching tabs'),
+      openTask: id => run($, update($, viewAtom, v => ({ ...v, taskId: id, confirmDelete: null })), 'Opening the task'),
+      back: () => run($, update($, viewAtom, v => ({ ...v, taskId: null, confirmDelete: null })), 'Going back'),
+      addTask: subject => run($, addTask($, subject), 'Adding the task'),
+      setSubject: (id, subject) => run($, setSubject($, id, subject), 'Renaming the task'),
+      setDescription: (id, text) => run($, setDescription($, id, text), 'Saving the description'),
+      setStatus: (id, status) => run($, setStatus($, id, status), 'Changing the status'),
+      moveTask: (id, how) => run($, reorderTask($, id, how), 'Moving the task'),
+      askDelete: id => run($, update($, viewAtom, v => ({ ...v, confirmDelete: id })), 'Deleting'),
+      deleteTask: id => run($, deleteTask($, id), 'Deleting the task'),
+      cancelDelete: () => run($, update($, viewAtom, v => ({ ...v, confirmDelete: null })), 'Keeping the task'),
+      toggleDone: () => run($, update($, viewAtom, v => ({ ...v, showDone: !v.showDone })), 'Showing done tasks'),
+      setName: name => run($, setName($, name), 'Saving the name'),
+      setBackground: text => run($, setBackground($, text), 'Saving the background'),
+      addGoal: text => run($, addGoal($, text), 'Adding the goal'),
+      openGoal: id => run($, update($, viewAtom, v => ({ ...v, goalId: id })), 'Opening the goal'),
+      setGoalText: (id, text) => run($, setGoalText($, id, text), 'Saving the goal'),
+      toggleGoal: id => run($, toggleGoal($, id), 'Marking the goal'),
+      moveGoal: (id, how) => run($, reorderGoal($, id, how), 'Moving the goal'),
+      deleteGoal: id => run($, deleteGoal($, id), 'Deleting the goal'),
+      openMessage: id => run($, update($, viewAtom, v => ({ ...v, messageId: id, composeTo: null })), 'Opening the message'),
+      closeMessage: () => run($, update($, viewAtom, v => ({ ...v, messageId: null, composeTo: null })), 'Going back'),
+      toggleHandled: () => run($, update($, viewAtom, v => ({ ...v, showHandled: !v.showHandled })), 'Showing handled messages'),
+      markHandled: id => run($, changeMessage($, id, x => ({ ...x, isHandled: !x.isHandled })), 'Marking the message'),
+      askClaude: id => run($, askClaude($, id), 'Asking Claude'),
+      reply: (id, text) => run($, replyTo($, id, text), 'Sending the reply'),
+      compose: to => run($, update($, viewAtom, v => ({ ...v, composeTo: to, messageId: null })), 'Writing a message'),
+      sendNew: (to, text) => run($, sendFromPane($, to, to, text, `compose-${to}`), 'Sending the message'),
+      refreshMessages: () => run($, refreshMessages($), 'Reading the messages'),
+      addPr: text => run($, addPr($, text), 'Adding the PR'),
+      openPr: url => run($, update($, viewAtom, v => ({ ...v, prUrl: url })), 'Opening the PR'),
+      closePr: () => run($, update($, viewAtom, v => ({ ...v, prUrl: null })), 'Going back'),
+      refreshPr: url => run($, readPr($, url), 'Reading the PR'),
+      refreshPrs: () => run($, readPrs($, openPrUrls(board)), 'Reading the PRs'),
+      removePr: url => run($, removePr($, url), 'Removing the PR'),
+      addFinding: title => run($, addFindingFromPane($, title), 'Adding the finding'),
+      openFinding: id => run($, update($, viewAtom, v => ({ ...v, findingId: id })), 'Opening the finding'),
+      closeFinding: () => run($, update($, viewAtom, v => ({ ...v, findingId: null })), 'Going back'),
+      setFinding: (id, field, value) => run($, setFinding($, id, field, value), 'Saving the finding'),
+      findingToTask: id => run($, findingToTask($, id), 'Making the task'),
+      toggleFinding: id => run($, toggleFinding($, id), 'Changing the finding'),
+      addDecision: text => run($, addDecision($, text), 'Logging the decision'),
+      openDecision: id => run($, update($, viewAtom, v => ({ ...v, decisionId: id })), 'Opening the decision'),
+      closeDecision: () => run($, update($, viewAtom, v => ({ ...v, decisionId: null })), 'Going back'),
+      decide: (id, answer) => run($, decide($, id, answer, drafts.get(`decision-words-${id}`) ?? ''), 'Deciding'),
+      decideOther: (id, text) => run($, decide($, id, text, text), 'Deciding'),
+      confirmDecision: id => run($, confirmDecision($, id), 'Confirming the decision'),
+      reopenDecision: id => run($, reopenDecision($, id), 'Reopening the decision'),
+      withdrawDecision: id => run($, withdrawDecision($, id), 'Withdrawing the decision'),
+      decisionPage: page => run($, update($, viewAtom, v => ({ ...v, decisionPage: Math.max(0, page) })), 'Turning the page'),
+    }
+    const model = {
+      board,
+      tasks: orderedTasks(tasks, board.order),
+      place: (id: string) => placeInGroup(tasks, board.order, id),
+      view,
+      draft: (key: string, stored: string) => drafts.get(key) ?? stored,
+      columns: e.props.bodyColumns,
+      isTerminal: e.surface === 'terminal',
+      peers: await read($, peersAtom),
+      rows: e.props.scroll.bodyRows,
+    }
+    return boardPane(E, model, act)
+  })
+}

@@ -1,0 +1,447 @@
+// The pane's tree. It gets the surface's element table, plain data and
+// callbacks; it never gets `$` (the hooks in register.tsx do the work).
+//
+// The look follows the Quota pane beside it: dim labels, a `█░` bar in color,
+// plain buttons; and the engine's own task list: ■ in progress, □ pending, ✓ done.
+import type { Color, ElementTable, RenderChildren } from 'claude-code'
+
+import type { BoardFile, Goal, Peer, TaskRow, TaskStatus, View } from '../types'
+import type { Move } from './board'
+import { waitingOn } from './messages'
+import { composeView, messageDetail, messagesView } from './pane-messages'
+import { decisionDetail, decisionsView } from './pane-decisions'
+import { bugsView, findingEditor, prDetail, prsView } from './pane-work'
+import { toConfirm } from './decisions'
+import { isOpenPr } from './prs'
+import { STATUS_GLYPH, STATUS_LABEL } from './tasks'
+
+export type PaneModel = {
+  board: BoardFile
+  // Every live task, in board order.
+  tasks: readonly TaskRow[]
+  // Where a task stands in its status group.
+  place: (id: string) => { at: number; of: number }
+  view: View
+  // The text a field holds: what the person typed and has not submitted, or
+  // the stored value.
+  draft: (key: string, stored: string) => string
+  // Cells across the pane's body (the Pane's `bodyColumns`).
+  columns: number
+  // The terminal draws the bar and the rule as text; other surfaces their own.
+  isTerminal: boolean
+  // The sessions ListAgents listed when the Messages tab last asked.
+  peers: readonly Peer[]
+  // The rows of the pane's room (the Pane's `scroll.bodyRows`): a page of
+  // decisions is what fits.
+  rows: number
+}
+
+export type PaneActions = {
+  draft: (key: string, text: string) => void
+  tab: (tab: View['tab']) => void
+  openTask: (id: string) => void
+  back: () => void
+  addTask: (subject: string) => void
+  setSubject: (id: string, subject: string) => void
+  setDescription: (id: string, description: string) => void
+  setStatus: (id: string, status: TaskStatus) => void
+  moveTask: (id: string, how: Move) => void
+  askDelete: (id: string) => void
+  deleteTask: (id: string) => void
+  cancelDelete: () => void
+  toggleDone: () => void
+  setName: (name: string) => void
+  setBackground: (background: string) => void
+  addGoal: (text: string) => void
+  openGoal: (id: string) => void
+  setGoalText: (id: string, text: string) => void
+  toggleGoal: (id: string) => void
+  moveGoal: (id: string, how: Move) => void
+  deleteGoal: (id: string) => void
+  openMessage: (id: string) => void
+  closeMessage: () => void
+  toggleHandled: () => void
+  markHandled: (id: string) => void
+  askClaude: (id: string) => void
+  reply: (id: string, text: string) => void
+  compose: (to: string) => void
+  sendNew: (to: string, text: string) => void
+  refreshMessages: () => void
+  addPr: (text: string) => void
+  openPr: (url: string) => void
+  closePr: () => void
+  refreshPr: (url: string) => void
+  refreshPrs: () => void
+  removePr: (url: string) => void
+  addFinding: (title: string) => void
+  openFinding: (id: string) => void
+  closeFinding: () => void
+  setFinding: (id: string, field: 'title' | 'detail' | 'location' | 'severity', value: string) => void
+  findingToTask: (id: string) => void
+  toggleFinding: (id: string) => void
+  addDecision: (text: string) => void
+  openDecision: (id: string) => void
+  closeDecision: () => void
+  decide: (id: string, answer: string) => void
+  decideOther: (id: string, text: string) => void
+  confirmDecision: (id: string) => void
+  reopenDecision: (id: string) => void
+  withdrawDecision: (id: string) => void
+  decisionPage: (page: number) => void
+}
+
+const STATUS_OPTIONS = (['pending', 'in_progress', 'completed'] as const).map(value => ({
+  value,
+  label: STATUS_LABEL[value],
+}))
+
+const STATUS_COLOR: Record<TaskStatus, Color | undefined> = {
+  in_progress: 'claude',
+  pending: undefined,
+  completed: 'success',
+}
+
+const ids = (list: readonly string[]): string => list.map(id => `#${id}`).join(', ')
+
+export function boardPane(E: ElementTable, m: PaneModel, act: PaneActions) {
+  const { Box, Text } = E
+  const selected = m.view.taskId === null ? undefined : m.tasks.find(t => t.id === m.view.taskId)
+  const goal = m.view.goalId === null ? undefined : m.board.goals.find(g => g.id === m.view.goalId)
+  const message = m.view.messageId === null ? undefined : m.board.messages.find(x => x.id === m.view.messageId)
+  let body
+  if (m.view.tab === 'project') body = goal ? goalEditor(E, m, act, goal) : projectView(E, m, act)
+  else if (m.view.tab === 'messages') {
+    if (message) body = messageDetail(E, m, act, message)
+    else if (m.view.composeTo !== null) body = composeView(E, m, act, m.view.composeTo)
+    else body = messagesView(E, m, act)
+  } else if (m.view.tab === 'prs') {
+    const pr = m.view.prUrl === null ? undefined : m.board.prs.find(x => x.url === m.view.prUrl)
+    body = pr ? prDetail(E, act, pr) : prsView(E, m, act)
+  } else if (m.view.tab === 'bugs') {
+    const finding = m.view.findingId === null ? undefined : m.board.findings.find(x => x.id === m.view.findingId)
+    body = finding ? findingEditor(E, m, act, finding) : bugsView(E, m, act)
+  } else if (m.view.tab === 'decisions') {
+    const decision = m.view.decisionId === null ? undefined : m.board.decisions.find(x => x.id === m.view.decisionId)
+    body = decision ? decisionDetail(E, m, act, decision) : decisionsView(E, m, act)
+  } else body = selected ? taskEditor(E, m, act, selected) : taskList(E, m, act)
+
+  return (
+    <Box flexDirection="column">
+      {header(E, m)}
+      {tabs(E, m, act)}
+      {m.view.warning !== '' ? <Text color="warning">{`⚠ ${m.view.warning}`}</Text> : null}
+      {m.view.notice !== '' ? <Text color="error">{`✕ ${m.view.notice}`}</Text> : null}
+      <Box flexDirection="column" marginTop={1}>
+        {body}
+      </Box>
+    </Box>
+  )
+}
+
+// The project's name, and how many tasks are done as a bar, under a rule that
+// parts the board from the engine's row of pane tabs above it.
+function header(E: ElementTable, m: PaneModel) {
+  const { Box, Text, Progress } = E
+  const name = m.board.name.trim()
+  const done = m.tasks.filter(t => t.status === 'completed').length
+  const total = m.tasks.length
+  const count = `${done} of ${total} done`
+  let progress = null
+  if (total > 0 && m.isTerminal) {
+    const width = Math.max(0, m.columns - count.length - 1)
+    const filled = Math.round((done / total) * width)
+    progress = (
+      <Text>
+        <Text color="success">{'█'.repeat(filled)}</Text>
+        <Text dimColor>{`${'░'.repeat(width - filled)} ${count}`}</Text>
+      </Text>
+    )
+  } else if (total > 0) {
+    progress = <Progress label="Tasks done" value={done} max={total} valueText={count} color="success" />
+  }
+
+  return (
+    <Box flexDirection="column" marginBottom={1}>
+      {m.isTerminal ? <Text dimColor>{'─'.repeat(Math.max(0, m.columns))}</Text> : null}
+      <Box flexDirection="column" marginTop={1}>
+        {name !== '' ? (
+          <Text bold color="claude" wrap="truncate-end">
+            {name}
+          </Text>
+        ) : (
+          <Text dimColor italic>
+            No project name yet: set one on the Project tab
+          </Text>
+        )}
+        {progress}
+      </Box>
+    </Box>
+  )
+}
+
+function tabs(E: ElementTable, m: PaneModel, act: PaneActions) {
+  const { Box, Text, Button } = E
+  const open = m.tasks.filter(t => t.status !== 'completed').length
+  const goalsDone = m.board.goals.filter(g => g.isDone).length
+  const unread = m.board.messages.filter(x => x.dir === 'in' && !x.isHandled).length
+  const waiting = waitingOn(m.board.messages).length
+  const openPrs = m.board.prs.filter(isOpenPr).length
+  const openFindings = m.board.findings.filter(f => f.status === 'open').length
+  const forPerson = m.board.decisions.filter(d => d.status === 'open' || toConfirm(d)).length
+  const messageCount = [unread > 0 ? String(unread) : '', waiting > 0 ? `⧗${waiting}` : ''].filter(x => x !== '').join(' ')
+  const tab = (id: View['tab'], label: string, count: string) => {
+    const isActive = m.view.tab === id
+    return (
+      <Button key={`tab-${id}`} label={label} plain onPress={() => act.tab(id)}>
+        <Text bold={isActive} underline={isActive} color={isActive ? 'claude' : undefined} dimColor={!isActive}>
+          {label}
+        </Text>
+        <Text dimColor>{count === '' ? '' : ` ${count}`}</Text>
+      </Button>
+    )
+  }
+
+  return (
+    <Box flexDirection="column">
+      <Box flexDirection="row" flexWrap="wrap" columnGap={3}>
+        {tab('tasks', 'Tasks', open > 0 ? String(open) : '')}
+        {tab('project', 'Project', m.board.goals.length > 0 ? `${goalsDone}/${m.board.goals.length}` : '')}
+        {tab('messages', 'Messages', messageCount)}
+        {tab('prs', 'PRs', openPrs > 0 ? String(openPrs) : '')}
+        {tab('bugs', 'Bugs', openFindings > 0 ? String(openFindings) : '')}
+        {tab('decisions', 'Decisions', forPerson > 0 ? `?${forPerson}` : '')}
+      </Box>
+      {m.isTerminal ? <Text dimColor>{'─'.repeat(Math.max(0, m.columns))}</Text> : null}
+    </Box>
+  )
+}
+
+function section(E: ElementTable, title: string, count: string, color: Color | undefined, rows: RenderChildren[]) {
+  const { Box, Text } = E
+  return (
+    <Box flexDirection="column" marginBottom={1}>
+      <Text>
+        <Text bold color={color}>
+          {title}
+        </Text>
+        <Text dimColor>{count === '' ? '' : `  ${count}`}</Text>
+      </Text>
+      {rows}
+    </Box>
+  )
+}
+
+function taskRow(E: ElementTable, act: PaneActions, task: TaskRow, idWidth: number) {
+  const { Button, Text } = E
+  const isDone = task.status === 'completed'
+  const parts = [
+    <Text color={STATUS_COLOR[task.status]}>{STATUS_GLYPH[task.status]}</Text>,
+    ' ',
+    <Text dimColor>{`#${task.id}`.padEnd(idWidth)}</Text>,
+    ' ',
+    <Text wrap="truncate-end" dimColor={isDone} strikethrough={isDone}>
+      {task.subject}
+    </Text>,
+  ]
+  if (task.blockedBy.length > 0 && !isDone) {
+    parts.push(<Text color="warning">{` ⧗${task.blockedBy.map(id => `#${id}`).join(',')}`}</Text>)
+  }
+  return (
+    <Button key={`task-${task.id}`} plain onPress={() => act.openTask(task.id)}>
+      {parts}
+    </Button>
+  )
+}
+
+function taskList(E: ElementTable, m: PaneModel, act: PaneActions) {
+  const { Box, Text, Button, Input } = E
+  const active = m.tasks.filter(t => t.status === 'in_progress')
+  const pending = m.tasks.filter(t => t.status === 'pending')
+  const done = m.tasks.filter(t => t.status === 'completed')
+  // The ids line up: each is padded to the longest shown.
+  const idWidth = Math.max(0, ...m.tasks.map(t => t.id.length + 1))
+  const rows = (list: readonly TaskRow[]) => list.map(t => taskRow(E, act, t, idWidth))
+
+  return (
+    <Box flexDirection="column">
+      <Box marginBottom={1}>
+        <Input
+          key={`add-task-${m.tasks.length}`}
+          label="Add"
+          placeholder="a task, Enter adds it"
+          submitLabel="add"
+          value={m.draft('add-task', '')}
+          onInput={text => act.draft('add-task', text)}
+          onSubmit={text => act.addTask(text)}
+        />
+      </Box>
+      {m.tasks.length === 0 ? <Text dimColor>No tasks in this session yet.</Text> : null}
+      {active.length > 0 ? section(E, 'In progress', String(active.length), 'claude', rows(active)) : null}
+      {pending.length > 0 ? section(E, 'Pending', String(pending.length), undefined, rows(pending)) : null}
+      {done.length === 0 ? null : (
+        <Button key="toggle-done" label="Done" plain onPress={() => act.toggleDone()}>
+          <Text color="success">{`${m.view.showDone ? '▾' : '▸'} Done`}</Text>
+          <Text dimColor>{`  ${done.length}`}</Text>
+        </Button>
+      )}
+      {m.view.showDone ? rows(done) : null}
+    </Box>
+  )
+}
+
+function taskEditor(E: ElementTable, m: PaneModel, act: PaneActions, task: TaskRow) {
+  const { Box, Text, Button, Input, Select, Markdown } = E
+  const blocked = task.blockedBy.length > 0 ? ` · blocked by ${ids(task.blockedBy)}` : ''
+  const blocks = task.blocks.length > 0 ? ` · blocks ${ids(task.blocks)}` : ''
+  const isOpen = task.status !== 'completed'
+  const confirming = m.view.confirmDelete === task.id
+  const place = m.place(task.id)
+
+  return (
+    <Box flexDirection="column">
+      <Button key="back" label="← All tasks" plain dimColor onPress={() => act.back()} />
+      <Box flexDirection="column" marginTop={1} marginBottom={1}>
+        <Text bold>
+          <Text color={STATUS_COLOR[task.status]}>{`${STATUS_GLYPH[task.status]} `}</Text>
+          {task.subject}
+        </Text>
+        <Text dimColor>{`#${task.id} · ${STATUS_LABEL[task.status]} ${place.at} of ${place.of}${blocked}${blocks}`}</Text>
+      </Box>
+      <Input
+        key={`subject-${task.id}`}
+        label="Title"
+        submitLabel="save"
+        value={m.draft(`subject-${task.id}`, task.subject)}
+        onInput={text => act.draft(`subject-${task.id}`, text)}
+        onSubmit={text => act.setSubject(task.id, text)}
+      />
+      <Select
+        key={`status-${task.id}`}
+        label="Status"
+        options={STATUS_OPTIONS}
+        value={task.status}
+        onSelect={value => act.setStatus(task.id, value as TaskStatus)}
+      />
+      <Input
+        key={`desc-${task.id}`}
+        label="Description"
+        rows={6}
+        submitLabel="save"
+        value={m.draft(`desc-${task.id}`, task.description)}
+        onInput={text => act.draft(`desc-${task.id}`, text)}
+        onSubmit={text => act.setDescription(task.id, text)}
+      />
+      <Box flexDirection="row" flexWrap="wrap" columnGap={3} marginTop={1}>
+        {isOpen ? <Button key="move-top" label="⇈ Top" plain onPress={() => act.moveTask(task.id, 'top')} /> : null}
+        {isOpen ? <Button key="move-up" label="↑ Up" plain onPress={() => act.moveTask(task.id, 'up')} /> : null}
+        {isOpen ? <Button key="move-down" label="↓ Down" plain onPress={() => act.moveTask(task.id, 'down')} /> : null}
+        <Button key="delete" label="Delete" plain onPress={() => act.askDelete(task.id)}>
+          <Text color="error">✕ Delete</Text>
+        </Button>
+      </Box>
+      {confirming ? (
+        <Box flexDirection="row" flexWrap="wrap" columnGap={2} marginTop={1}>
+          <Text color="error">{`Delete #${task.id}?`}</Text>
+          <Button key="delete-yes" label="Delete it" variant="primary" onPress={() => act.deleteTask(task.id)} />
+          <Button key="delete-no" label="Keep it" onPress={() => act.cancelDelete()} />
+        </Box>
+      ) : null}
+      {task.description.trim() !== '' ? (
+        <Box flexDirection="column" marginTop={1} borderStyle="round" borderDimColor paddingX={1}>
+          <Markdown text={task.description} />
+        </Box>
+      ) : null}
+    </Box>
+  )
+}
+
+function goalRow(E: ElementTable, act: PaneActions, goal: Goal) {
+  const { Button, Text } = E
+  return (
+    <Button key={`goal-${goal.id}`} plain onPress={() => act.openGoal(goal.id)}>
+      <Text color={goal.isDone ? 'success' : undefined}>{goal.isDone ? '✓' : '□'}</Text>
+      {' '}
+      <Text wrap="truncate-end" dimColor={goal.isDone} strikethrough={goal.isDone}>
+        {goal.text}
+      </Text>
+    </Button>
+  )
+}
+
+function projectView(E: ElementTable, m: PaneModel, act: PaneActions) {
+  const { Box, Input } = E
+  const done = m.board.goals.filter(g => g.isDone).length
+
+  return (
+    <Box flexDirection="column">
+      <Input
+        key="name"
+        label="Name"
+        placeholder="Session name"
+        submitLabel="save"
+        value={m.draft('name', m.board.name)}
+        onInput={text => act.draft('name', text)}
+        onSubmit={text => act.setName(text)}
+      />
+      <Box flexDirection="column" marginTop={1} marginBottom={1}>
+        <Input
+          key="background"
+          label="Background"
+          rows={5}
+          placeholder="What this session is for, what Claude should know"
+          submitLabel="save"
+          value={m.draft('background', m.board.background)}
+          onInput={text => act.draft('background', text)}
+          onSubmit={text => act.setBackground(text)}
+        />
+      </Box>
+      {section(E, 'Goals', m.board.goals.length > 0 ? `${done} of ${m.board.goals.length} done` : '', 'claude', [
+        ...m.board.goals.map(g => goalRow(E, act, g)),
+        <Input
+          key={`add-goal-${m.board.goals.length}`}
+          label="Add"
+          placeholder="a goal, Enter adds it"
+          submitLabel="add"
+          value={m.draft('add-goal', '')}
+          onInput={text => act.draft('add-goal', text)}
+          onSubmit={text => act.addGoal(text)}
+        />,
+      ])}
+    </Box>
+  )
+}
+
+function goalEditor(E: ElementTable, m: PaneModel, act: PaneActions, goal: Goal) {
+  const { Box, Button, Input, Text } = E
+
+  return (
+    <Box flexDirection="column">
+      <Button key="goal-back" label="← Project" plain dimColor onPress={() => act.tab('project')} />
+      <Box flexDirection="column" marginTop={1}>
+        <Input
+          key={`goal-text-${goal.id}`}
+          label="Goal"
+          submitLabel="save"
+          value={m.draft(`goal-text-${goal.id}`, goal.text)}
+          onInput={text => act.draft(`goal-text-${goal.id}`, text)}
+          onSubmit={text => act.setGoalText(goal.id, text)}
+        />
+      </Box>
+      <Box flexDirection="row" flexWrap="wrap" columnGap={3} marginTop={1}>
+        <Button
+          key="goal-done"
+          label={goal.isDone ? 'Mark open' : 'Mark done'}
+          plain
+          onPress={() => act.toggleGoal(goal.id)}
+        >
+          <Text color={goal.isDone ? undefined : 'success'}>{goal.isDone ? '□ Mark open' : '✓ Mark done'}</Text>
+        </Button>
+        <Button key="goal-up" label="↑ Up" plain onPress={() => act.moveGoal(goal.id, 'up')} />
+        <Button key="goal-down" label="↓ Down" plain onPress={() => act.moveGoal(goal.id, 'down')} />
+        <Button key="goal-delete" label="Delete" plain onPress={() => act.deleteGoal(goal.id)}>
+          <Text color="error">✕ Delete</Text>
+        </Button>
+      </Box>
+    </Box>
+  )
+}

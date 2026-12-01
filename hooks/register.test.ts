@@ -1,0 +1,642 @@
+import { expect, mock, test } from 'claude-code/testing'
+import type { On, SessionMessage } from 'claude-code'
+
+const CONFIG = '/cfg'
+const SID = 's1'
+const BOARD_FILE = `${CONFIG}/plugins/data/project-board/${SID}.json`
+const TASKS = `${CONFIG}/tasks/${SID}`
+
+const PANE = {
+  plugin: 'project-board',
+  component: 'Pane',
+  requestId: 'project-board',
+  props: {
+    title: 'Board',
+    isFocused: true,
+    bodyColumns: 48,
+    placement: 'dock',
+    scroll: { offset: 0, bodyRows: 40 },
+    view: {},
+  },
+} as const
+
+type Task = { id: string; subject: string; status: string; description?: string; blockedBy?: string[] }
+
+const TASK_LIST: Task[] = [
+  { id: '1', subject: 'Write tests', status: 'pending' },
+  { id: '2', subject: 'Build the pane', status: 'in_progress' },
+  { id: '3', subject: 'Spike', status: 'completed' },
+  { id: '4', subject: 'Ship it', status: 'pending', blockedBy: ['1'] },
+]
+
+const board = (fields: Record<string, unknown>) => ({
+  version: 1,
+  sessionId: SID,
+  name: '',
+  background: '',
+  goals: [],
+  order: [],
+  definitionRow: null,
+  updatedAt: '',
+  ...fields,
+})
+
+// Everything beneath the mod: files on a map, the task tools writing them as
+// the engine does, the conversation's rows, a compaction that drops rows.
+function engine(on: On, tasks: Task[], boardText?: string, opts: { refuseRegisters?: number } = {}) {
+  const files = new Map<string, string>()
+  let mtime = 1
+  const write = (path: string, text: string) => {
+    files.set(path, text)
+    mtime += 1
+  }
+  for (const t of tasks) {
+    write(`${TASKS}/${t.id}.json`, JSON.stringify({ description: '', activeForm: '', blocks: [], blockedBy: [], ...t }))
+  }
+  if (boardText !== undefined) write(BOARD_FILE, boardText)
+  const taskCalls: Record<string, unknown>[] = []
+  // The conversation's rows as `$.session.messages` reads them.
+  const convo: SessionMessage[] = []
+  const sends: { to: string; text: string }[] = []
+  const submits: string[] = []
+  // `gh pr view <target> --json …` answers from here, by target.
+  const ghViews = new Map<string, Record<string, unknown>>()
+  const ghCalls: string[][] = []
+  const renames: string[] = []
+  const dropped = new Set<string>()
+  const session = mock.session(on)
+  const clock = mock.clock(on)
+
+  mock.env(on, { HOME: '/home', CLAUDE_CONFIG_DIR: CONFIG })
+  on('session.id', () => ({ value: SID }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  let refusals = opts.refuseRegisters ?? 0
+  let registers = 0
+  on('command.register', () => {
+    if (refusals > 0) {
+      refusals -= 1
+      throw new Error('$.command.register is not available in this mode: no session is bound in this process')
+    }
+    registers += 1
+    return { value: { command: 'board' } }
+  })
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.panes', () => ({
+    value: [{ id: 'project-board', title: 'Board', isShown: true, isFocused: false, isPlaced: true }],
+  }))
+  on('command.run', (_, e) => {
+    renames.push(String(e.args))
+    return { text: `Session renamed to: ${e.args}` }
+  })
+  on('fs.exists', (_, e) => ({ value: files.has(e.path) || [...files.keys()].some(k => k.startsWith(`${e.path}/`)) }))
+  on('fs.read', (_, e) => {
+    const text = files.get(e.path)
+    if (text === undefined) throw new Error(`ENOENT: ${e.path}`)
+    return { value: text }
+  })
+  on('fs.write', (_, e) => {
+    write(e.path, e.text)
+    return { value: undefined }
+  })
+  on('fs.list', (_, e) => ({
+    value: [...files.keys()]
+      .filter(k => k.startsWith(`${e.path}/`) && !k.slice(e.path.length + 1).includes('/'))
+      .map(k => ({ name: k.slice(e.path.length + 1), kind: 'file' as const, isLink: false, size: files.get(k)?.length ?? 0, mtimeMs: mtime })),
+  }))
+  on('session.messages', (_, e) => {
+    if (e.last !== undefined) return { value: convo.slice(-e.last) }
+    const at = convo.findIndex(row => row.uuid === e.after)
+    if (at !== -1 && !dropped.has(String(e.after))) return { value: convo.slice(at + 1) }
+    const isLive = session.appended().some(row => row.uuid === e.after) && !dropped.has(String(e.after))
+    return { value: isLive ? [] : { deny: `no row ${e.after}` } }
+  })
+  on('process.run', (_, e) => {
+    ghCalls.push([...e.argv])
+    const view = ghViews.get(String(e.argv[3]))
+    const ran = view ? { exitCode: 0, stdout: JSON.stringify(view), stderr: '' } : { exitCode: 1, stdout: '', stderr: 'no pull requests found\n' }
+    return { value: { ...ran, isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('session.send', (_, e) => {
+    sends.push({ to: e.to, text: e.text })
+    return { isDelivered: true as const }
+  })
+  on('prompt.submit', (_, e) => {
+    submits.push(e.text)
+    return { text: e.text }
+  })
+  on('tool.call', (_, e) => {
+    // The engine stamps each call with an id; the record keeps what the mod asked.
+    const { tool_use_id: _id, ...input } = e as unknown as Record<string, unknown>
+    if (input.tool === 'ListAgents') {
+      return { result: { listing: '', sections: [{ kind: 'sessions', total: 1, rows: [{ name: 'docs-session', ref: 'r1', status: 'idle' }] }] } }
+    }
+    taskCalls.push(input)
+    if (input.tool === 'TaskCreate') {
+      const ids = [...files.keys()].filter(k => k.startsWith(`${TASKS}/`)).map(k => Number(k.slice(TASKS.length + 1, -5)))
+      const id = String(Math.max(0, ...ids) + 1)
+      write(`${TASKS}/${id}.json`, JSON.stringify({ id, subject: input.subject, description: input.description, activeForm: '', status: 'pending', blocks: [], blockedBy: [] }))
+      return { result: { task: { id, subject: input.subject } } }
+    }
+    if (input.tool === 'TaskUpdate') {
+      const path = `${TASKS}/${input.taskId}.json`
+      const held = JSON.parse(files.get(path) ?? '{}') as Record<string, unknown>
+      if (input.status === 'deleted') files.delete(path)
+      else {
+        const { tool: _tool, taskId: _id, ...fields } = input
+        write(path, JSON.stringify({ ...held, ...fields }))
+      }
+      mtime += 1
+      return { result: { success: true, taskId: input.taskId } }
+    }
+    return { result: {} }
+  })
+
+  const rows = () => session.appended().map(row => row.message.content.map(b => String((b as { text?: string }).text)).join(''))
+  const storedBoard = () => JSON.parse(files.get(BOARD_FILE) ?? 'null') as Record<string, unknown> | null
+  return { files, taskCalls, renames, dropped, session, clock, rows, storedBoard, registers: () => registers, convo, sends, submits, ghViews, ghCalls }
+}
+
+const taskKeys = async (ui: { findAll: (q: { type: string }) => Promise<{ key: string | undefined }[]> }) =>
+  (await ui.findAll({ type: 'Button' })).map(b => b.key ?? '').filter(k => k.startsWith('task-'))
+
+test('the pane lists every task in board order, done ones folded, on every surface', async ($, on) => {
+  const goals = [{ id: 'g1', text: 'Ship stage 1', isDone: false }]
+  const tasks = TASK_LIST.map(t => (t.id === '2' ? { ...t, description: 'Build it **now**' } : t))
+  const messages = [{ id: 'm1', dir: 'in', peer: 'docs-session', address: '', text: 'Hello', at: '2026-12-01T01:00:00.000Z', isHandled: false }]
+  const prs = [{ url: 'https://github.com/o/r/pull/7', repo: 'o/r', number: 7, title: 'Seven', state: 'OPEN', isDraft: false, reviewDecision: '', checks: { pass: 1, fail: 0, pending: 0 }, verdict: '', checkedAt: '', error: '' }]
+  const findings = [{ id: 'f1', title: 'Leak', detail: 'grows', location: 'a.ts:3', severity: 'high', status: 'open', taskId: null, by: 'claude', at: '2026-12-01T01:00:00.000Z' }]
+  const decisions = [{ id: 'd1', sourceId: '', question: 'Ship now?', options: [{ label: 'Yes', effect: 'today' }, { label: 'No', effect: '' }], recommendation: 'Yes', status: 'open', answer: '', words: '', by: 'claude', isConfirmed: false, at: '2026-12-01T01:00:00.000Z', decidedAt: '' }]
+  engine(on, tasks, JSON.stringify(board({ name: 'Board mod', order: ['4', '1'], goals, messages, prs, findings, decisions })))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    // In progress first, then pending in the person's order; done folded.
+    expect(await taskKeys(ui)).toEqual(['task-2', 'task-4', 'task-1'])
+    expect((await ui.find({ key: 'task-4' }))?.text).toContain('⧗#1')
+    await ui.press({ key: 'toggle-done' })
+    expect(await taskKeys(ui)).toEqual(['task-2', 'task-4', 'task-1', 'task-3'])
+    await ui.press({ key: 'toggle-done' })
+    // Every view draws on every surface: the editor (with its preview card),
+    // the project tab and the goal editor.
+    await ui.press({ key: 'task-2' })
+    expect(await ui.drawn()).toMatchObject({ type: 'Box' })
+    expect(await ui.find({ key: 'move-top' })).toBeDefined()
+    await ui.press({ key: 'back' })
+    await ui.press({ key: 'tab-project' })
+    expect(await ui.drawn()).toMatchObject({ type: 'Box' })
+    await ui.press({ key: 'goal-g1' })
+    expect(await ui.drawn()).toMatchObject({ type: 'Box' })
+    expect(await ui.find({ key: 'goal-done' })).toBeDefined()
+    // The Messages tab, a message and a new message to a listed session.
+    await ui.press({ key: 'tab-messages' })
+    expect(await ui.drawn()).toMatchObject({ type: 'Box' })
+    await ui.press({ key: 'msg-m1' })
+    expect(await ui.find({ key: 'reply-m1' })).toBeDefined()
+    await ui.press({ key: 'message-back' })
+    await ui.press({ key: 'peer-docs-session' })
+    expect(await ui.find({ key: 'compose-docs-session' })).toBeDefined()
+    await ui.press({ key: 'compose-back' })
+    // The PRs tab and a PR; the Bugs tab and a finding.
+    await ui.press({ key: 'tab-prs' })
+    expect(await ui.drawn()).toMatchObject({ type: 'Box' })
+    await ui.press({ key: 'pr-o/r-7' })
+    expect(await ui.find({ key: 'pr-remove' })).toBeDefined()
+    await ui.press({ key: 'pr-back' })
+    await ui.press({ key: 'tab-bugs' })
+    expect(await ui.drawn()).toMatchObject({ type: 'Box' })
+    await ui.press({ key: 'finding-f1' })
+    expect(await ui.find({ key: 'finding-task' })).toBeDefined()
+    await ui.press({ key: 'finding-back' })
+    // The Decisions tab and a question waiting for the person.
+    await ui.press({ key: 'tab-decisions' })
+    expect(await ui.drawn()).toMatchObject({ type: 'Box' })
+    await ui.press({ key: 'decision-d1' })
+    expect(await ui.find({ key: 'decision-pick-0' })).toBeDefined()
+    await ui.press({ key: 'decision-back' })
+    await ui.press({ key: 'tab-tasks' })
+    await ui.unmount()
+  }
+})
+
+test('renaming a task calls TaskUpdate and tells Claude once, 3 s after the change', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  await ui.press({ key: 'task-1' })
+  await ui.input({ key: 'subject-1', text: 'Write the tests' })
+
+  expect(box.taskCalls).toContainEqual({ tool: 'TaskUpdate', taskId: '1', subject: 'Write the tests' })
+  expect(box.rows()).toEqual([])
+  await box.clock.advance(2999)
+  expect(box.rows()).toEqual([])
+  await box.clock.advance(1)
+  // The board itself is empty: only the change goes, no definition.
+  expect(box.rows()).toHaveLength(1)
+  expect(box.rows()[0]).toContain('task #1 renamed to "Write the tests"')
+  await ui.unmount()
+})
+
+test('adding and deleting a task go through the task tools', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+
+  await ui.input({ key: 'add-task-4', text: 'Write the README' })
+  expect(box.taskCalls).toContainEqual({ tool: 'TaskCreate', subject: 'Write the README', description: '' })
+  expect(await taskKeys(ui)).toContain('task-5')
+
+  await ui.press({ key: 'task-5' })
+  await ui.press({ key: 'delete' })
+  expect(box.taskCalls.filter(c => c.status === 'deleted')).toEqual([])
+  await ui.press({ key: 'delete-yes' })
+  expect(box.taskCalls).toContainEqual({ tool: 'TaskUpdate', taskId: '5', status: 'deleted' })
+  expect(await taskKeys(ui)).not.toContain('task-5')
+
+  await box.clock.advance(3000)
+  expect(box.rows()).toHaveLength(1)
+  expect(box.rows()[0]).toContain('added task #5: "Write the README"')
+  expect(box.rows()[0]).toContain('deleted task #5')
+  await ui.unmount()
+})
+
+test('moving a task writes the order and sends the definition, which states it', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  await ui.press({ key: 'task-1' })
+  expect((await ui.find({ type: 'Text', text: /^#1 ·/ }))?.text).toContain('Pending 1 of 2')
+  await ui.press({ key: 'move-down' })
+  expect((await ui.find({ type: 'Text', text: /^#1 ·/ }))?.text).toContain('Pending 2 of 2')
+
+  // The move shows where the pane draws it: within the pending group.
+  expect(box.storedBoard()?.order).toEqual(['2', '4', '1', '3'])
+  await ui.press({ key: 'back' })
+  expect(await taskKeys(ui)).toEqual(['task-2', 'task-4', 'task-1'])
+  await box.clock.advance(3000)
+  // No definition was live: it goes, and the order change it states is not repeated.
+  expect(box.rows()).toHaveLength(1)
+  expect(box.rows()[0]).toContain('Task order the person set (top first, work in this order): #2, #4, #1')
+  expect(box.storedBoard()?.definitionRow).toBe(box.session.appended()[0]?.uuid)
+  await ui.unmount()
+})
+
+test('a turn sends the definition when no row carries it, and never twice', async ($, on) => {
+  const goals = [{ id: 'g1', text: 'Ship stage 1', isDone: false }]
+  const box = engine(on, TASK_LIST, JSON.stringify(board({ name: 'Board mod', goals })))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: false })
+
+  await $.turn.start({ text: 'hi', turnId: 't1' })
+  expect(box.rows()).toHaveLength(1)
+  expect(box.rows()[0]).toContain('Name: Board mod')
+  expect(box.rows()[0]).toContain('- [ ] Ship stage 1')
+
+  // The row still anchors: nothing more.
+  await $.turn.start({ text: 'again', turnId: 't2' })
+  expect(box.rows()).toHaveLength(1)
+
+  // A compaction dropped it: the next turn sends it again and records the new row.
+  box.dropped.add(String(box.session.appended()[0]?.uuid))
+  await $.turn.start({ text: 'after compact', turnId: 't3' })
+  expect(box.rows()).toHaveLength(2)
+  expect(box.storedBoard()?.definitionRow).toBe(box.session.appended()[1]?.uuid)
+
+  // A subagent's turn sends nothing.
+  box.dropped.add(String(box.session.appended()[1]?.uuid))
+  await $.turn.start({ text: 'sub', turnId: 't4', agentId: 'a1' })
+  expect(box.rows()).toHaveLength(2)
+})
+
+test('the project tab saves the name, renames the session and keeps goals', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  await ui.press({ key: 'tab-project' })
+  await ui.input({ key: 'name', text: 'project-board' })
+  await ui.input({ key: 'add-goal-0', text: 'Tasks pane' })
+  await ui.input({ key: 'add-goal-1', text: 'Messages tab' })
+  await ui.press({ key: 'goal-g1' })
+  await ui.press({ key: 'goal-done' })
+
+  expect(box.renames).toEqual(['project-board'])
+  expect(box.storedBoard()?.name).toBe('project-board')
+  expect(box.storedBoard()?.goals).toEqual([
+    { id: 'g1', text: 'Tasks pane', isDone: true },
+    { id: 'g2', text: 'Messages tab', isDone: false },
+  ])
+  await box.clock.advance(3000)
+  // The definition carries the name and goals; their change lines are not repeated.
+  expect(box.rows()).toHaveLength(1)
+  expect(box.rows()[0]).toContain('- [x] Tasks pane')
+  await ui.unmount()
+})
+
+test('a board file this version does not read is left as it is', async ($, on) => {
+  const text = JSON.stringify({ version: 3, sessionId: SID, name: 'future' })
+  const box = engine(on, TASK_LIST, text)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  expect((await ui.find({ type: 'Text', text: /not a board this version reads/ }))?.text).toContain(BOARD_FILE)
+  await ui.press({ key: 'tab-project' })
+  await ui.input({ key: 'name', text: 'overwrite?' })
+  expect(box.files.get(BOARD_FILE)).toBe(text)
+  // A task call that goes through clears the notice, never the warning.
+  await ui.press({ key: 'tab-tasks' })
+  await ui.input({ key: 'add-task-4', text: 'one more' })
+  expect((await ui.find({ type: 'Text', text: /not a board this version reads/ }))?.text).toContain(BOARD_FILE)
+  await ui.unmount()
+})
+
+test('a value an earlier version stored is declined', async ($, on) => {
+  engine(on, [])
+  on('state.get', () => ({ value: { value: [{ id: 1 }], version: 1 } }))
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  expect((await ui.find({ type: 'Text', text: /No tasks/ }))?.text).toBe('No tasks in this session yet.')
+  await ui.unmount()
+})
+
+test('in a process that holds no session yet, the start waits and the next turn starts the board', async ($, on) => {
+  const box = engine(on, TASK_LIST, JSON.stringify(board({ name: 'Board mod' })), { refuseRegisters: 1 })
+  await $.session.start({ cwd: '/', surface: null, isInteractive: false })
+  expect(box.registers()).toBe(0)
+
+  await $.turn.start({ text: 'hi', turnId: 't1' })
+  expect(box.registers()).toBe(1)
+  expect(box.rows()).toHaveLength(1)
+  expect(box.rows()[0]).toContain('Name: Board mod')
+
+  // Registered and started once: a later turn does neither again.
+  await $.turn.start({ text: 'again', turnId: 't2' })
+  expect(box.registers()).toBe(1)
+})
+
+const peerRow = (uuid: string, name: string, body: string) => ({
+  role: 'user' as const,
+  uuid,
+  toolUses: [],
+  text: `Another Claude session sent a message:\n<cross-session-message from="uds:/tmp/cc-socks/9.sock" from-name="${name}" from-mode="prompting">\n${body}\n</cross-session-message>`,
+})
+const sendRow = (uuid: string, id: string, to: string, message: string, result: string) => ({
+  role: 'assistant' as const,
+  uuid,
+  text: '',
+  toolUses: [{ tool_use_id: id, tool: 'SendMessage', input: { to, message }, text: result }],
+})
+const INBOX = 'in that session\'s inbox, not yet read by its Claude'
+
+test('the turn reads messages between sessions; waiting on clears when the other session answers', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  // History from before the board ran is logged as handled: no old send waits.
+  box.convo.push(peerRow('r0', 'docs', 'An old note'))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'hi', turnId: 't0' })
+  expect(box.storedBoard()?.messages).toMatchObject([{ id: 'r0', isHandled: true }])
+
+  box.convo.push(sendRow('r1', 'call-1', 'docs-session', 'Can you check the pull?', `"Can you check" → docs-session (another Claude session); ${INBOX}`))
+  box.convo.push(sendRow('r2', 'call-2', 'a77579bde566e6d67', 'agent work', 'Message queued for delivery to a77579bde566e6d67 at its next tool round'))
+  await $.turn.start({ text: 'hi', turnId: 't1' })
+
+  // The send to another session is logged; the send to this session's own agent is not.
+  expect(box.storedBoard()?.messages).toMatchObject([{ id: 'r0' }, { id: 'call-1', dir: 'out', peer: 'docs-session', isHandled: false }])
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-messages' })
+  expect(await ui.find({ key: 'waiting-call-1' })).toBeDefined()
+  expect((await ui.find({ key: 'peer-docs-session' }))?.text).toContain('docs-session')
+
+  // The answer comes as a row; the next read logs it and the wait ends.
+  box.convo.push(peerRow('r3', 'docs-session', 'Checked: the pull is fine.'))
+  await $.turn.start({ text: 'next', turnId: 't2' })
+  expect(await ui.find({ key: 'waiting-call-1' })).toBeUndefined()
+  expect((await ui.find({ key: 'msg-r3' }))?.text).toContain('Checked: the pull is fine.')
+  // Nothing the person set and no compaction: no board note for the tracked part.
+  expect(box.rows()).toEqual([])
+  await ui.unmount()
+})
+
+test('a reply goes to the address the message came from and Claude is told; ask Claude submits no peer words', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  box.convo.push(peerRow('r0', 'docs', 'An old note'))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'hi', turnId: 't0' })
+  box.convo.push(peerRow('r1', 'docs-session', 'PEER-ONLY-WORDS please review #12'))
+  await $.turn.start({ text: 'hi', turnId: 't1' })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-messages' })
+  await ui.press({ key: 'msg-r1' })
+
+  await ui.input({ key: 'reply-r1', text: 'On it after lunch.' })
+  expect(box.sends).toEqual([{ to: 'uds:/tmp/cc-socks/9.sock', text: 'On it after lunch.' }])
+  expect(box.storedBoard()?.messages).toMatchObject([{ id: 'r0' }, { id: 'r1', dir: 'in' }, { dir: 'out', peer: 'docs-session', text: 'On it after lunch.' }])
+  await box.clock.advance(3000)
+  expect(box.rows()[0]).toContain('the person sent docs-session a message from the pane:\nOn it after lunch.')
+
+  await ui.press({ key: 'ask-claude' })
+  expect(box.submits).toHaveLength(1)
+  expect(box.submits[0]).toContain('docs-session')
+  expect(box.submits[0]).not.toContain('PEER-ONLY-WORDS')
+  expect((box.storedBoard()?.messages as { isHandled: boolean }[])[1]?.isHandled).toBe(true)
+  await ui.unmount()
+})
+
+test('a board holding only what it tracks sends the definition once the rows read before are gone', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  box.convo.push(peerRow('r0', 'docs', 'An old note'))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: false })
+  await $.turn.start({ text: 'hi', turnId: 't0' })
+  box.convo.push(sendRow('r1', 'call-1', 'docs-session', 'Can you check the pull?', `→ docs-session; ${INBOX}`))
+  await $.turn.start({ text: 'hi', turnId: 't1' })
+  expect(box.rows()).toEqual([])
+
+  // A compaction took the rows the board had read.
+  box.dropped.add('r1')
+  await $.turn.start({ text: 'after compact', turnId: 't2' })
+  expect(box.rows()).toHaveLength(1)
+  expect(box.rows()[0]).toContain("Tracked by the board from this conversation (not the person's words):")
+  expect(box.rows()[0]).toContain('waiting on a reply from docs-session')
+  expect(box.rows()[0]).not.toContain('standing definition')
+})
+
+test('a description the person saves reaches Claude with its text', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'task-1' })
+  await ui.input({ key: 'desc-1', text: 'Cover the reorder path.\nAnd the delete path.' })
+  await box.clock.advance(3000)
+  expect(box.rows()[0]).toContain('task #1 description now:\nCover the reorder path.\nAnd the delete path.')
+  await ui.unmount()
+})
+
+const PR_URL = 'https://github.com/o/r/pull/12'
+const prView = (state: string, verdict: string) => ({
+  url: PR_URL,
+  number: 12,
+  title: 'Add the board',
+  state,
+  isDraft: false,
+  reviewDecision: 'REVIEW_REQUIRED',
+  statusCheckRollup: [{ conclusion: 'SUCCESS' }, { conclusion: 'FAILURE' }],
+  reviews: [{ body: `## Codex review\n\n### ${verdict}`, submittedAt: '2026-12-01T00:00:00Z' }],
+})
+
+test('a gh pr create in the rows puts its PR on the board; the PRs tab reads it, every 3 min while shown', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  box.ghViews.set(PR_URL, prView('OPEN', '🔴 Changes needed'))
+  box.convo.push({ role: 'assistant', uuid: 'r1', text: '', toolUses: [{ tool_use_id: 'b1', tool: 'Bash', input: { command: 'gh pr create --fill' }, text: `${PR_URL}\n` }] })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'hi', turnId: 't1' })
+  await box.clock.settle()
+
+  expect(box.ghCalls[0]).toEqual(['gh', 'pr', 'view', PR_URL, '--json', 'number,title,state,isDraft,reviewDecision,statusCheckRollup,reviews,url'])
+  expect((box.storedBoard()?.prs as Record<string, unknown>[])[0]).toMatchObject({ number: 12, state: 'OPEN', checks: { pass: 1, fail: 1, pending: 0 }, verdict: '🔴 Changes needed' })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-prs' })
+  const reads = box.ghCalls.length
+  box.ghViews.set(PR_URL, prView('MERGED', '🟢 Approval recommended'))
+  await box.clock.advance(180_000)
+  expect(box.ghCalls.length).toBe(reads + 1)
+  // Merged: off the open list, and no longer read.
+  expect(await ui.find({ key: 'pr-o/r-12' })).toBeUndefined()
+  await box.clock.advance(180_000)
+  expect(box.ghCalls.length).toBe(reads + 1)
+  // Nothing the person did: no note.
+  expect(box.rows()).toEqual([])
+  await ui.unmount()
+})
+
+test('the person adds a PR by number and stops tracking it; Claude is told both', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  box.ghViews.set('12', prView('OPEN', '🟢 Approval recommended'))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-prs' })
+  await ui.input({ key: 'add-pr-0', text: 'soon' })
+  expect((await ui.find({ type: 'Text', text: /Not a PR/ }))?.text).toContain('soon')
+  await ui.input({ key: 'add-pr-0', text: '#12' })
+  expect((await ui.find({ key: 'pr-o/r-12' }))?.text).toContain('Add the board')
+
+  await ui.press({ key: 'pr-o/r-12' })
+  await ui.press({ key: 'pr-remove' })
+  expect(box.storedBoard()?.prs).toEqual([])
+  await box.clock.advance(3000)
+  // The add and the removal share a key: the later one stands.
+  expect(box.rows()[0]).toContain(`the person stopped tracking PR ${PR_URL}`)
+  await ui.unmount()
+})
+
+test("Claude's note_finding puts a finding on the board; the person makes it a task", async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  // The tool is the mod's own: the generated tool types do not name it.
+  const noteFinding = $.tool.run as unknown as (input: Record<string, unknown>) => Promise<unknown>
+  const ran = await noteFinding({ tool: 'mcp__project-board__note_finding', tool_use_id: 'n1', title: 'Leak in the poll', detail: 'grows', location: 'register.tsx:160', severity: 'high' })
+  expect(ran).toMatchObject({ result: 'Noted finding f1 (high) on the project board: Leak in the poll' })
+  expect(await noteFinding({ tool: 'mcp__project-board__note_finding', tool_use_id: 'n2', title: ' ' })).toMatchObject({ deny: 'A finding needs a title.' })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-bugs' })
+  await ui.press({ key: 'finding-f1' })
+  await ui.press({ key: 'finding-task' })
+  expect(box.taskCalls).toContainEqual({
+    tool: 'TaskCreate',
+    subject: 'Leak in the poll',
+    description: 'grows\n\nWhere: register.tsx:160\n\nFrom finding f1 (high) on the project board.',
+  })
+  expect((box.storedBoard()?.findings as Record<string, unknown>[])[0]).toMatchObject({ status: 'tasked', taskId: '5' })
+  await box.clock.advance(3000)
+  expect(box.rows()[0]).toContain('the person made finding f1 task #5')
+  await ui.unmount()
+})
+
+const askRow = (uuid: string, id: string) => ({
+  role: 'assistant' as const,
+  uuid,
+  text: '',
+  toolUses: [
+    {
+      tool_use_id: id,
+      tool: 'AskUserQuestion',
+      input: {},
+      text: 'Your questions have been answered',
+      result: {
+        questions: [{ question: 'One log per session?', header: 'Scope', options: [{ label: 'Per session', description: '' }, { label: 'Per project', description: '' }], multiSelect: false }],
+        answers: { 'One log per session?': 'Per session' },
+        annotations: {},
+      },
+    },
+  ],
+})
+
+test('an answered question is logged by itself and stands in the definition after a compaction', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  box.convo.push(peerRow('r0', 'docs', 'An old note'))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: false })
+  await $.turn.start({ text: 'hi', turnId: 't0' })
+  box.convo.push(askRow('r1', 'q1'))
+  await $.turn.start({ text: 'hi', turnId: 't1' })
+  expect(box.storedBoard()?.decisions).toMatchObject([{ id: 'd1', question: 'One log per session?', answer: 'Per session', by: 'question' }])
+  // Claude saw the answer when it came: no board note yet.
+  expect(box.rows()).toEqual([])
+
+  box.dropped.add('r1')
+  await $.turn.start({ text: 'after compact', turnId: 't2' })
+  expect(box.rows()[0]).toContain("The person's decisions in this session (their decision log, the record;")
+  expect(box.rows()[0]).toContain('- d1 (')
+  expect(box.rows()[0]).toContain('One log per session? → Per session')
+})
+
+test('log_decision asks; the person picks in the pane with words; a recorded one waits for a confirm', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const logDecision = $.tool.run as unknown as (input: Record<string, unknown>) => Promise<unknown>
+  expect(
+    await logDecision({ tool: 'mcp__project-board__log_decision', tool_use_id: 'l1', question: 'Page size?', options: [{ label: 'Fit the pane', effect: 'no number' }, { label: '20', effect: 'fixed' }], recommendation: 'Fit the pane' }),
+  ).toMatchObject({ result: expect.stringContaining('Posted decision d1') })
+  expect(await logDecision({ tool: 'mcp__project-board__log_decision', tool_use_id: 'l2', question: 'Scope?', answer: 'per session', quote: 'one log per session, please' })).toMatchObject({
+    result: expect.stringContaining('Logged decision d2 as recorded by you'),
+  })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-decisions' })
+  expect((await ui.find({ key: 'tab-decisions' }))?.text).toContain('?2')
+  await ui.press({ key: 'decision-d1' })
+  await ui.input({ key: 'decision-words-d1', text: 'whatever fits', kind: 'change' })
+  await ui.press({ key: 'decision-pick-0' })
+  expect((box.storedBoard()?.decisions as Record<string, unknown>[])[0]).toMatchObject({ status: 'decided', answer: 'Fit the pane', words: 'whatever fits', isConfirmed: true })
+
+  await ui.press({ key: 'decision-d2' })
+  await ui.press({ key: 'decision-confirm' })
+  expect((box.storedBoard()?.decisions as Record<string, unknown>[])[1]).toMatchObject({ isConfirmed: true })
+  await box.clock.advance(3000)
+  expect(box.rows()[0]).toContain('the person decided d1: "Page size?" → "Fit the pane". Their words: "whatever fits"')
+  expect(box.rows()[0]).toContain('the person confirmed decision d2: "Scope?" → "per session"')
+  await ui.unmount()
+})
+
+test('the decided list is paged to what fits the pane, newest first', async ($, on) => {
+  const at = '2026-12-01T01:00:00.000Z'
+  const decisions = Array.from({ length: 20 }, (_, n) => ({ id: `d${n + 1}`, sourceId: '', question: '', options: [], recommendation: '', status: 'decided', answer: `rule ${n + 1}`, words: '', by: 'person', isConfirmed: true, at, decidedAt: at }))
+  engine(on, TASK_LIST, JSON.stringify(board({ decisions })))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  // 20 rows of room less the 14 the pane draws around the list: 6 a page.
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal', props: { ...PANE.props, scroll: { offset: 0, bodyRows: 20 } } })
+  await ui.press({ key: 'tab-decisions' })
+  const shown = async () => (await ui.findAll({ type: 'Button' })).map(b => b.key ?? '').filter(k => /^decision-d\d+$/.test(k))
+  expect(await shown()).toEqual(['decision-d20', 'decision-d19', 'decision-d18', 'decision-d17', 'decision-d16', 'decision-d15'])
+  expect((await ui.find({ type: 'Text', text: /of 4$/ }))?.text).toBe('1 of 4')
+  await ui.press({ key: 'decisions-older' })
+  await ui.press({ key: 'decisions-older' })
+  await ui.press({ key: 'decisions-older' })
+  expect(await shown()).toEqual(['decision-d2', 'decision-d1'])
+  // Past the last page it stays on the last.
+  await ui.press({ key: 'decisions-older' })
+  expect(await shown()).toEqual(['decision-d2', 'decision-d1'])
+  await ui.unmount()
+})

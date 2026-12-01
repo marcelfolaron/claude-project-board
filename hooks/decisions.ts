@@ -1,0 +1,130 @@
+// Pure rules of the decision log: what an AskUserQuestion answer in the rows
+// logs, what log_decision takes, and how the Decisions tab pages its list.
+import type { Decision, DecisionOption } from '../types'
+import type { RowLike } from './messages'
+
+// A decision as found or given, before the log numbers it.
+export type NewDecision = Omit<Decision, 'id'>
+
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null
+const str = (value: unknown): string => (typeof value === 'string' ? value : '')
+
+export function newDecisionId(decisions: readonly Decision[]): string {
+  const used = decisions.map(d => Number(/^d(\d+)$/.exec(d.id)?.[1] ?? 0))
+  return `d${Math.max(0, ...used) + 1}`
+}
+
+// Numbers new entries after the ones the log holds, leaving out any whose
+// source the log has already.
+export function appendDecisions(log: readonly Decision[], found: readonly NewDecision[]): Decision[] {
+  const next = [...log]
+  for (const d of found) {
+    if (d.sourceId !== '' && next.some(x => x.sourceId === d.sourceId)) continue
+    next.push({ ...d, id: newDecisionId(next) })
+  }
+  return next
+}
+
+// The questions the person answered through AskUserQuestion: the tool's record
+// holds each question, its options and the answer by question text.
+export function decisionsFromRows(rows: readonly RowLike[], at: string): NewDecision[] {
+  const found: NewDecision[] = []
+  for (const row of rows) {
+    if (row.role !== 'assistant') continue
+    for (const use of row.toolUses) {
+      if (use.tool !== 'AskUserQuestion' || use.isError === true || !isRecord(use.result)) continue
+      const questions = Array.isArray(use.result.questions) ? use.result.questions.filter(isRecord) : []
+      const answers = isRecord(use.result.answers) ? use.result.answers : {}
+      const annotations = isRecord(use.result.annotations) ? use.result.annotations : {}
+      questions.forEach((q, n) => {
+        const question = str(q.question)
+        const answer = str(answers[question])
+        if (question === '' || answer === '') return
+        const options: DecisionOption[] = (Array.isArray(q.options) ? q.options.filter(isRecord) : []).map(o => ({
+          label: str(o.label),
+          effect: str(o.description),
+        }))
+        const note = annotations[question]
+        found.push({
+          sourceId: `${use.tool_use_id}#${n}`,
+          question,
+          options,
+          recommendation: options.find(o => /\(recommended\)\s*$/i.test(o.label))?.label ?? '',
+          status: 'decided',
+          answer,
+          words: isRecord(note) ? str(note.notes) : '',
+          by: 'question',
+          isConfirmed: true,
+          at,
+          decidedAt: at,
+        })
+      })
+    }
+  }
+  return found
+}
+
+// log_decision's input, checked; a string says what is wrong. With an answer
+// it records a decision the person gave (unconfirmed until they confirm it);
+// without one it asks them an open question.
+export function decisionInput(input: Record<string, unknown>, at: string): NewDecision | string {
+  const question = str(input.question).trim()
+  if (question === '') return 'A decision needs its question.'
+  const options: DecisionOption[] = (Array.isArray(input.options) ? input.options.filter(isRecord) : [])
+    .map(o => ({ label: str(o.label).trim(), effect: str(o.effect).trim() }))
+    .filter(o => o.label !== '')
+  const answer = str(input.answer).trim()
+  const words = str(input.quote).trim()
+  if (answer !== '' && words === '') return "A decision the person gave needs their words as `quote`, as they wrote them."
+  if (answer === '' && options.length < 2) return 'An open question needs at least two options for the person to pick from.'
+  return {
+    sourceId: '',
+    question,
+    options,
+    recommendation: str(input.recommendation).trim(),
+    status: answer === '' ? 'open' : 'decided',
+    answer,
+    words,
+    by: 'claude',
+    isConfirmed: false,
+    at,
+    decidedAt: answer === '' ? '' : at,
+  }
+}
+
+// A decision that stands as the person's: answered by them, or recorded by
+// Claude and confirmed by them.
+export const isStanding = (d: Decision): boolean => d.status === 'decided' && (d.by !== 'claude' || d.isConfirmed)
+
+export const toConfirm = (d: Decision): boolean => d.status === 'decided' && d.by === 'claude' && !d.isConfirmed
+
+// One page of a list, newest first: the page asked for, held inside the pages
+// there are, and how many pages there are.
+export function pageOf<T>(list: readonly T[], page: number, size: number): { items: T[]; page: number; pages: number } {
+  const per = Math.max(1, Math.floor(size))
+  const pages = Math.max(1, Math.ceil(list.length / per))
+  const at = Math.min(Math.max(0, page), pages - 1)
+  return { items: list.slice(at * per, at * per + per), page: at, pages }
+}
+
+export const LOG_DECISION_SPEC = {
+  name: 'log_decision',
+  title: 'Log a decision',
+  description:
+    "Writes to this session's decision log on the project board, the record of what the person decided. (1) When the person has decided something in plain words, record it: the question, their answer, and their words as `quote`, as they wrote them; it shows as recorded by you until they confirm it. (2) To ask a decision that does not block the current work, leave out `answer`: give the options with their effects and your recommendation; the person answers in the board's Decisions tab and you get a note. Answers given through AskUserQuestion are logged by the board itself: do not log them again. Never log your own choice as the person's.",
+  inputSchema: {
+    type: 'object',
+    properties: {
+      question: { type: 'string', description: 'The decision, as a question.' },
+      options: {
+        type: 'array',
+        description: 'The choices, each with what it does.',
+        items: { type: 'object', properties: { label: { type: 'string' }, effect: { type: 'string' } }, required: ['label'] },
+      },
+      recommendation: { type: 'string', description: 'The option you recommend, by its label.' },
+      answer: { type: 'string', description: 'What the person decided; leave out to ask them.' },
+      quote: { type: 'string', description: "The person's own words that gave the answer." },
+    },
+    required: ['question'],
+  },
+} as const

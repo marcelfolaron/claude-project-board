@@ -1,0 +1,176 @@
+// The project-board contract: the values the mod keeps in $.state, and the
+// board file it keeps per session.
+
+export type TaskStatus = 'pending' | 'in_progress' | 'completed'
+
+// One task as the engine keeps it in <configDir>/tasks/<sessionId>/<id>.json.
+export type TaskRow = {
+  id: string
+  subject: string
+  description: string
+  activeForm: string
+  status: TaskStatus
+  blocks: string[]
+  blockedBy: string[]
+}
+
+export type Goal = { id: string; text: string; isDone: boolean }
+
+// One message between this session and another session, as the board logs it.
+// Only logged: the board never holds or consumes a delivery.
+export type MessageEntry = {
+  // The row's uuid for one received, the SendMessage call's tool_use_id for one
+  // Claude sent, `pane-<ms>` for one the person sent from the pane.
+  id: string
+  dir: 'in' | 'out'
+  // The other session's name: the envelope's `from-name`, or the `to` a send named.
+  peer: string
+  // The other session's address (`uds:/…`, `bridge:…`) when one was given.
+  address: string
+  // The first 500 characters; the full text is in the transcript.
+  text: string
+  // When the board saw it (received rows carry no time of their own).
+  at: string
+  // Received: the person marked it handled. Sent: the person stopped waiting.
+  isHandled: boolean
+}
+
+export type ChecksSummary = { pass: number; fail: number; pending: number }
+
+// A pull request this session opened or the person added, with its last status.
+export type PrEntry = {
+  url: string
+  repo: string
+  number: number
+  title: string
+  // OPEN, MERGED or CLOSED as `gh` says; '' before the first read.
+  state: string
+  isDraft: boolean
+  // APPROVED, CHANGES_REQUESTED, REVIEW_REQUIRED or '' as `gh` says.
+  reviewDecision: string
+  checks: ChecksSummary
+  // The `### ` line of the newest review that starts with the Codex marker.
+  verdict: string
+  checkedAt: string
+  // Why the last read failed; '' when it went through.
+  error: string
+}
+
+export type Severity = 'low' | 'medium' | 'high'
+
+// A bug or problem noted for later, by Claude (note_finding) or the person.
+export type Finding = {
+  id: string
+  title: string
+  detail: string
+  location: string
+  severity: Severity
+  status: 'open' | 'tasked' | 'dismissed'
+  // The task it became.
+  taskId: string | null
+  by: 'claude' | 'person'
+  at: string
+}
+
+export type DecisionOption = { label: string; effect: string }
+
+// One entry of the session's decision log, the record of what the person
+// decided: the log is the record, one log per session.
+export type Decision = {
+  // d1, d2, … in the order logged.
+  id: string
+  // For an AskUserQuestion answer: `<tool_use_id>#<question index>`, so a row
+  // read twice logs it once; '' otherwise.
+  sourceId: string
+  // '' for a decision the person wrote straight into the log.
+  question: string
+  options: DecisionOption[]
+  // The option Claude recommended; '' for none.
+  recommendation: string
+  status: 'open' | 'decided' | 'withdrawn'
+  answer: string
+  // The person's own words with it: a question's notes, the quote Claude
+  // recorded, what the person typed beside a pick.
+  words: string
+  // question: answered through AskUserQuestion; claude: recorded or asked by
+  // Claude through log_decision; person: written in the pane.
+  by: 'question' | 'claude' | 'person'
+  // False for a decision Claude recorded from the person's words until the
+  // person confirms it.
+  isConfirmed: boolean
+  at: string
+  decidedAt: string
+}
+
+// <configDir>/plugins/data/project-board/<sessionId>.json: one writer (this
+// session), the truth across reloads, resumes and accounts. Version 1 files are
+// read and upgraded; a later version is declined and left as it is.
+export type BoardFile = {
+  version: 2
+  sessionId: string
+  name: string
+  background: string
+  goals: Goal[]
+  // Task ids, top first. Ids not in it follow in id order.
+  order: string[]
+  // The id `$.session.append` answered for the last full definition row.
+  definitionRow: string | null
+  messages: MessageEntry[]
+  prs: PrEntry[]
+  findings: Finding[]
+  decisions: Decision[]
+  updatedAt: string
+}
+
+// One change the person made in the pane, waiting to go to Claude. A later
+// change with the same key replaces it.
+export type PendingChange = { key: string; text: string }
+
+// A session or agent ListAgents listed.
+export type Peer = { name: string; ref: string; kind: string; status: string }
+
+export type Tab = 'tasks' | 'project' | 'messages' | 'prs' | 'bugs' | 'decisions'
+
+export type View = {
+  tab: Tab
+  // The task whose editor shows; null for the list.
+  taskId: string | null
+  // The goal whose editor shows; null for the goal list.
+  goalId: string | null
+  // The message whose detail shows; null for the lists.
+  messageId: string | null
+  // The session a new message is written to; null when none.
+  composeTo: string | null
+  // The PR whose detail shows.
+  prUrl: string | null
+  // The finding whose editor shows.
+  findingId: string | null
+  // The decision whose detail shows.
+  decisionId: string | null
+  // The page of decided entries shown, 0 the newest.
+  decisionPage: number
+  // The task waiting for a second press on Delete.
+  confirmDelete: string | null
+  showDone: boolean
+  // Handled messages, sent messages, dismissed or tasked findings, closed PRs.
+  showHandled: boolean
+  // The last refusal or failure, shown at the top of the pane until the next
+  // action goes through.
+  notice: string
+  // What holds for the whole load (a board file this version does not read).
+  warning: string
+}
+
+declare module 'claude-code' {
+  interface PluginState {
+    'project-board': {
+      board: Shaped<BoardFile>
+      tasks: Shaped<TaskRow[]>
+      view: Shaped<View>
+      pending: Shaped<PendingChange[]>
+      peers: Shaped<Peer[]>
+      // The newest conversation row the board has read; the next read starts after it.
+      rowsSeen: Shaped<string | null>
+    }
+  }
+}
