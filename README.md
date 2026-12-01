@@ -6,6 +6,8 @@ messages with other sessions, its pull requests, the bugs it found and the decis
 
 Everything on the board is per session: each session has its own board.
 
+![The Tasks tab: in progress, pending and done tasks of the session](docs/screenshots/tasks.png)
+
 ## Prerequisites
 
 | What | Why the board needs it | How to set or check it | Without it |
@@ -63,6 +65,9 @@ copy: a change there reaches a session at its next `/reload-plugins` or start, w
   `TaskUpdate`, so the engine's own list stays correct.
 - **Project.** Name, background and goals of the session. When you save the name, the board also
   renames the session (`/rename`).
+
+  ![The Project tab: name, background and goals](docs/screenshots/project.png)
+
 - **Messages.** Messages between this session and other sessions: whom this session waits on (a
   session it wrote to that has not answered since), the inbox, and what it sent. Mark a message
   handled, reply, write to a session that ListAgents lists, or press "Ask Claude to handle": that
@@ -73,14 +78,23 @@ copy: a change there reaches a session at its next `/reload-plugins` or start, w
 - **PRs.** The pull requests this session opened (the URL a `gh pr create` printed) and any you add by
   URL, `owner/repo#12` or number. Each shows its state, draft, checks (passed, failed, pending), review
   decision and the review bot's verdict line.
+
+  ![The PRs tab with no open PR yet](docs/screenshots/prs.png)
+
 - **Bugs.** Findings noted for later. Claude notes them with its `note_finding` tool without stopping
   its work; you add them by hand. Edit one, make it a task, or dismiss it.
+
+  ![The Bugs tab with one open finding Claude noted](docs/screenshots/bugs.png)
+
 - **Decisions.** The session's decision log, the record of what you decided. Your answers to Claude's
   questions (AskUserQuestion) are logged by themselves. Claude logs a decision you gave in plain words
   with its `log_decision` tool, quoting you; it stays "to confirm" until you confirm it. Claude can
   also post a question that does not block its work: you pick an option, with words of your own if you
   like. Write a decision in yourself with "Add". The decided list shows one page at a time, as many
   as fit the pane.
+
+  ![The Decisions tab: decisions Claude recorded, waiting for a confirm, and a decided one](docs/screenshots/decisions.png)
+
 
 ## What Claude gets
 
