@@ -14,7 +14,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
-import type { BoardFile, Decision, Finding, MessageEntry, PendingChange, Peer, PlanText, PrEntry, TaskRow, TaskStatus, View } from '../types'
+import type { AgentDetail, AgentEntry, BoardFile, Decision, Finding, MessageEntry, PendingChange, Peer, PlanText, PrEntry, TaskRow, TaskStatus, View } from '../types'
 import {
   EMPTY_BOARD,
   INITIAL_VIEW,
@@ -35,6 +35,8 @@ import {
   quote,
 } from './board'
 import type { Move } from './board'
+import { agentCall, agentsFromRows, fromLive, isLive, mergeAgents } from './agents'
+import type { LiveAgent } from './agents'
 import { LOG_DECISION_SPEC, appendDecisions, decisionInput, decisionsFromRows } from './decisions'
 import { NOTE_FINDING_SPEC, findingInput, findingTask, isSeverity, newFindingId } from './findings'
 import { clip, messagesFromRows, peersFromListing, replyTarget } from './messages'
@@ -62,11 +64,13 @@ const LOG_DECISION_TOOL = /^mcp__project-board__log_decision$/
 
 // A shape tag changes with every change of the value's form, so a value stored
 // by an earlier load is declined, never read in the new form.
-const boardAtom = atom({ plugin: 'project-board', key: 'board' } as const, EMPTY_BOARD, { shape: 'board-4' })
+const boardAtom = atom({ plugin: 'project-board', key: 'board' } as const, EMPTY_BOARD, { shape: 'board-5' })
 const tasksAtom = atom({ plugin: 'project-board', key: 'tasks' } as const, [] as TaskRow[], { shape: 'tasks-1' })
-const viewAtom = atom({ plugin: 'project-board', key: 'view' } as const, INITIAL_VIEW, { shape: 'view-4' })
+const viewAtom = atom({ plugin: 'project-board', key: 'view' } as const, INITIAL_VIEW, { shape: 'view-5' })
 const peersAtom = atom({ plugin: 'project-board', key: 'peers' } as const, [] as Peer[], { shape: 'peers-1' })
 const planTextAtom = atom({ plugin: 'project-board', key: 'planText' } as const, null as PlanText | null, { shape: 'plan-text-1' })
+const agentRowsAtom = atom({ plugin: 'project-board', key: 'agentRows' } as const, {} as Record<string, string>, { shape: 'agent-rows-1' })
+const agentDetailAtom = atom({ plugin: 'project-board', key: 'agentDetail' } as const, null as AgentDetail | null, { shape: 'agent-detail-1' })
 const rowsSeenAtom = atom({ plugin: 'project-board', key: 'rowsSeen' } as const, null as string | null, { shape: 'rows-seen-1' })
 const pendingAtom = atom({ plugin: 'project-board', key: 'pending' } as const, [] as PendingChange[], {
   shape: 'pending-1',
@@ -87,6 +91,9 @@ let sending: Promise<void> = Promise.resolve()
 // Reads of the conversation's rows run one at a time: two at once would log a
 // message twice.
 let scanning: Promise<boolean> = Promise.resolve(false)
+// Reads of the subagents' conversations run one at a time too, apart from the
+// turn: the first one of a session can read many agents.
+let following: Promise<void> = Promise.resolve()
 // False when the board file holds something this version does not read: the
 // mod then never writes over it.
 let canWrite = true
@@ -248,11 +255,13 @@ async function scanNow($: EngineInterface): Promise<boolean> {
     await changeBoard($, b => (b.plan?.by === 'person' ? b : { ...b, plan: { path: planPath, by: 'plan-mode' } }))
     await loadPlan($)
   }
+  // The subagents are read after the turn has started, never ahead of it.
+  run($, followAgents($, agentsFromRows(rows as RowLike[], '', at)), 'Reading the subagents')
   const prs = prsFromRows(rows as RowLike[], new Set(held.prs.map(pr => pr.url)))
   if (prs.length > 0) {
     await changeBoard($, b => ({ ...b, prs: [...b.prs, ...prs.filter(n => !b.prs.some(pr => pr.url === n.url))] }))
     // gh runs after the turn has started, never ahead of it.
-    void readPrs($, prs.map(pr => pr.url)).catch((error: unknown) => showNotice($, `Reading the PRs failed: ${errorText(error)}`))
+    run($, readPrs($, prs.map(pr => pr.url)), 'Reading the PRs')
   }
   return wasDropped
 }
@@ -304,7 +313,7 @@ async function flushNow($: EngineInterface): Promise<void> {
 function scheduleFlush($: EngineInterface): void {
   flushTimer?.cancel()
   flushTimer = $.clock.after(DELTA_DEBOUNCE_MS, () => {
-    void flushChanges($).catch((error: unknown) => showNotice($, `Sending the board change failed: ${errorText(error)}`))
+    run($, flushChanges($), 'Sending the board change')
   })
 }
 
@@ -720,12 +729,98 @@ async function savePlan($: EngineInterface, text: string): Promise<void> {
   })
 }
 
+// The subagents: their Agent calls (`found`), the engine's live list, and each
+// agent's own conversation, read after its last row read until it has stopped,
+// for the PRs it opened and the agents it spawned. An agent that left the
+// engine's list while it looked live has ended.
+function followAgents($: EngineInterface, found: readonly AgentEntry[]): Promise<void> {
+  const next = following.then(() => followNow($, found))
+  following = next.catch(() => undefined)
+  return next
+}
+
+async function followNow($: EngineInterface, found: readonly AgentEntry[]): Promise<void> {
+  const at = new Date(await $.clock.now()).toISOString()
+  let live: LiveAgent[] = []
+  let isListed = false
+  try {
+    live = (await $.agent.list()) as unknown as LiveAgent[]
+    isListed = true
+  } catch {
+    // No list here (a session not bound yet): the calls in the rows still count.
+  }
+  const listed = new Set(live.map(info => info.id))
+  let board = await changeBoard($, b => {
+    const agents = mergeAgents(mergeAgents(b.agents, found), live.map(info => fromLive(info, at)))
+    return { ...b, agents: isListed ? agents.map(a => (isLive(a.status) && !listed.has(a.id) ? { ...a, status: 'ended' } : a)) : agents }
+  })
+  const anchors = { ...(await read($, agentRowsAtom)) }
+  const known = new Set(board.prs.map(pr => pr.url))
+  const prs: PrEntry[] = []
+  const spawned: AgentEntry[] = []
+  const done: string[] = []
+  for (const agent of board.agents) {
+    if (agent.isRead) continue
+    const seen = anchors[agent.id]
+    let rows = seen !== undefined ? await $.session.messages({ agentId: agent.id, after: seen }) : await $.session.messages({ agentId: agent.id, last: 4096 })
+    if (!Array.isArray(rows) && seen !== undefined) rows = await $.session.messages({ agentId: agent.id, last: 4096 })
+    if (Array.isArray(rows)) {
+      const newest = rows.at(-1)?.uuid
+      if (newest !== undefined) anchors[agent.id] = newest
+      for (const pr of prsFromRows(rows as RowLike[], known, agent.id)) {
+        known.add(pr.url)
+        prs.push(pr)
+      }
+      spawned.push(...agentsFromRows(rows as RowLike[], agent.id, at))
+    }
+    // An agent that has stopped is read once more, then left; one whose
+    // conversation cannot be read is left too.
+    if (!isLive(agent.status)) done.push(agent.id)
+  }
+  await update($, agentRowsAtom, () => anchors)
+  if (prs.length > 0 || spawned.length > 0 || done.length > 0) {
+    board = await changeBoard($, b => ({
+      ...b,
+      agents: mergeAgents(b.agents, spawned).map(a => (done.includes(a.id) ? { ...a, isRead: true } : a)),
+      prs: [...b.prs, ...prs.filter(pr => !b.prs.some(x => x.url === pr.url))],
+    }))
+  }
+  if (prs.length > 0) await readPrs($, prs.map(pr => pr.url))
+}
+
+// The detail of one subagent: its goal and report, from the call that spawned
+// it in the main conversation or in its parent agent's.
+async function openAgent($: EngineInterface, id: string): Promise<void> {
+  await update($, viewAtom, v => ({ ...v, agentId: id }))
+  const agent = (await read($, boardAtom)).agents.find(a => a.id === id)
+  if (!agent) return
+  const rows = agent.parentId === '' ? await $.session.messages({ last: 4096 }) : await $.session.messages({ agentId: agent.parentId, last: 4096 })
+  const detail = Array.isArray(rows) ? agentCall(rows as RowLike[], id) : { id, prompt: '', report: '', isFound: false }
+  await update($, agentDetailAtom, () => detail)
+}
+
+// The person's words to a running subagent; Claude is told what they sent.
+async function messageAgent($: EngineInterface, id: string, text: string): Promise<void> {
+  const words = text.trim()
+  const agent = (await read($, boardAtom)).agents.find(a => a.id === id)
+  if (words === '' || !agent) return
+  const sent = await $.session.send({ to: { agentId: id }, text: words })
+  if (!sent.isDelivered) {
+    await showNotice($, `The message to the subagent was not sent: ${sent.reason}`)
+    return
+  }
+  drafts.delete(`agent-message-${id}`)
+  await showNotice($, '')
+  await queueChange($, { key: `agent:${id}:message`, text: `the person sent subagent ${quote(agent.description || id)} a message from the pane:\n${words}` })
+}
+
 // A tab shows its list; the Messages tab reads what is new as it opens, and
 // the PRs tab reads the open PRs. Each tab starts with its folds closed.
 async function switchTab($: EngineInterface, tab: View['tab']): Promise<void> {
-  await update($, viewAtom, v => ({ ...v, tab, taskId: null, goalId: null, messageId: null, composeTo: null, prUrl: null, findingId: null, decisionId: null, decisionPage: 0, isEditingPlan: false, showHandled: false, confirmDelete: null }))
+  await update($, viewAtom, v => ({ ...v, tab, taskId: null, goalId: null, messageId: null, composeTo: null, prUrl: null, findingId: null, decisionId: null, decisionPage: 0, isEditingPlan: false, agentId: null, agentPage: 0, showHandled: false, confirmDelete: null }))
   if (tab === 'messages') await refreshMessages($)
   if (tab === 'project') await refreshPlan($)
+  if (tab === 'agents') await followAgents($, [])
   if (tab === 'prs') await readPrs($, openPrUrls(await read($, boardAtom)))
 }
 
@@ -784,8 +879,10 @@ async function askClaude($: EngineInterface, id: string): Promise<void> {
 
 // A pane handler runs after the drawing returned: a failure it does not catch
 // reaches nobody, so each one ends here.
+// Work left running in the background ends here too. Its notice can fail as
+// well (the module was unloaded meanwhile): that failure has nowhere to go.
 function run($: EngineInterface, work: Promise<unknown>, what: string): void {
-  void work.catch((error: unknown) => showNotice($, `${what} failed: ${errorText(error)}`))
+  void work.catch((error: unknown) => showNotice($, `${what} failed: ${errorText(error)}`).catch(() => undefined))
 }
 
 async function refreshAfterTaskTool($: EngineInterface): Promise<void> {
@@ -1000,6 +1097,11 @@ export const register: Register = (on, options) => {
       reloadPlan: () => run($, loadPlan($), 'Reading the plan'),
       unlinkPlan: () => run($, unlinkPlan($), 'Unlinking the plan'),
       savePlan: text => run($, savePlan($, text), 'Saving the plan'),
+      openAgent: id => run($, openAgent($, id), 'Opening the subagent'),
+      closeAgent: () => run($, update($, viewAtom, v => ({ ...v, agentId: null })), 'Going back'),
+      agentPage: page => run($, update($, viewAtom, v => ({ ...v, agentPage: Math.max(0, page) })), 'Turning the page'),
+      messageAgent: (id, text) => run($, messageAgent($, id, text), 'Sending the message'),
+      refreshAgents: () => run($, followAgents($, []), 'Reading the subagents'),
     }
     const model = {
       board,
@@ -1012,6 +1114,7 @@ export const register: Register = (on, options) => {
       peers: await read($, peersAtom),
       rows: e.props.scroll.bodyRows,
       planText: await read($, planTextAtom),
+      agentDetail: await read($, agentDetailAtom),
     }
     return boardPane(E, model, act)
   })

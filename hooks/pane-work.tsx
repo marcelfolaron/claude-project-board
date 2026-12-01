@@ -37,10 +37,12 @@ export function checksText(pr: PrEntry): string {
 
 const prKey = (pr: PrEntry): string => `pr-${pr.repo}-${pr.number}`
 
-function prRow(E: ElementTable, act: PaneActions, pr: PrEntry) {
+function prRow(E: ElementTable, act: PaneActions, pr: PrEntry, by: string) {
   const { Button, Text } = E
   const mark = prMark(pr)
-  const status = [checksText(pr), pr.reviewDecision.toLowerCase().replace(/_/g, ' '), pr.verdict, pr.error !== '' ? '⚠ last read failed' : ''].filter(x => x !== '').join(' · ')
+  const status = [checksText(pr), pr.reviewDecision.toLowerCase().replace(/_/g, ' '), pr.verdict, by !== '' ? `by ${by}` : '', pr.error !== '' ? '⚠ last read failed' : '']
+    .filter(x => x !== '')
+    .join(' · ')
   return (
     <Button key={prKey(pr)} plain onPress={() => act.openPr(pr.url)}>
       <Text color={mark.color} dimColor={mark.color === undefined}>
@@ -57,6 +59,8 @@ export function prsView(E: ElementTable, m: PaneModel, act: PaneActions) {
   const { Box, Text, Button, Input } = E
   const open = m.board.prs.filter(isOpenPr)
   const closed = m.board.prs.filter(pr => !isOpenPr(pr))
+  // The subagent that opened a PR, by its description.
+  const by = (pr: PrEntry) => (pr.agentId === '' ? '' : (m.board.agents.find(a => a.id === pr.agentId)?.description ?? 'a subagent'))
 
   return (
     <Box flexDirection="column">
@@ -74,14 +78,14 @@ export function prsView(E: ElementTable, m: PaneModel, act: PaneActions) {
       <Box flexDirection="column" marginBottom={1}>
         {heading(E, 'Open', open.length > 0 ? String(open.length) : '')}
         {open.length === 0 ? <Text dimColor>No open PR. A `gh pr create` in this session adds its PR here.</Text> : null}
-        {open.map(pr => prRow(E, act, pr))}
+        {open.map(pr => prRow(E, act, pr, by(pr)))}
       </Box>
       {closed.length === 0 ? null : (
         <Box flexDirection="column" marginBottom={1}>
           <Button key="toggle-closed-prs" label="Merged and closed" plain onPress={() => act.toggleHandled()}>
             <Text dimColor>{`${m.view.showHandled ? '▾' : '▸'} Merged and closed  ${closed.length}`}</Text>
           </Button>
-          {m.view.showHandled ? closed.map(pr => prRow(E, act, pr)) : null}
+          {m.view.showHandled ? closed.map(pr => prRow(E, act, pr, by(pr))) : null}
         </Box>
       )}
       <Button key="refresh-prs" label="↻ Refresh" plain onPress={() => act.refreshPrs()} />

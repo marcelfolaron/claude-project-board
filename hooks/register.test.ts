@@ -59,6 +59,9 @@ function engine(on: On, tasks: Task[], boardText?: string, opts: { refuseRegiste
   const taskCalls: Record<string, unknown>[] = []
   // The conversation's rows as `$.session.messages` reads them.
   const convo: SessionMessage[] = []
+  // Each subagent's own conversation, and what the engine lists now.
+  const agentConvos = new Map<string, SessionMessage[]>()
+  const agentList: Record<string, unknown>[] = []
   const sends: { to: string; text: string }[] = []
   const submits: string[] = []
   // `gh pr view <target> --json …` answers from here, by target.
@@ -110,7 +113,15 @@ function engine(on: On, tasks: Task[], boardText?: string, opts: { refuseRegiste
       .filter(k => k.startsWith(`${e.path}/`) && !k.slice(e.path.length + 1).includes('/'))
       .map(k => ({ name: k.slice(e.path.length + 1), kind: 'file' as const, isLink: false, size: files.get(k)?.length ?? 0, mtimeMs: mtime })),
   }))
+  on('agent.list', () => ({ value: agentList as never }))
   on('session.messages', (_, e) => {
+    if (e.agentId !== undefined) {
+      const rows = agentConvos.get(e.agentId)
+      if (rows === undefined) return { value: { deny: `no agent ${e.agentId}` } }
+      if (e.last !== undefined) return { value: rows.slice(-e.last) }
+      const at = rows.findIndex(row => row.uuid === e.after)
+      return { value: at === -1 ? { deny: `no row ${e.after}` } : rows.slice(at + 1) }
+    }
     if (e.last !== undefined) return { value: convo.slice(-e.last) }
     const at = convo.findIndex(row => row.uuid === e.after)
     if (at !== -1 && !dropped.has(String(e.after))) return { value: convo.slice(at + 1) }
@@ -160,7 +171,7 @@ function engine(on: On, tasks: Task[], boardText?: string, opts: { refuseRegiste
 
   const rows = () => session.appended().map(row => row.message.content.map(b => String((b as { text?: string }).text)).join(''))
   const storedBoard = () => JSON.parse(files.get(BOARD_FILE) ?? 'null') as Record<string, unknown> | null
-  return { files, write, taskCalls, renames, dropped, session, clock, rows, storedBoard, registers: () => registers, convo, sends, submits, ghViews, ghCalls }
+  return { agentConvos, agentList, files, write, taskCalls, renames, dropped, session, clock, rows, storedBoard, registers: () => registers, convo, sends, submits, ghViews, ghCalls }
 }
 
 const taskKeys = async (ui: { findAll: (q: { type: string }) => Promise<{ key: string | undefined }[]> }) =>
@@ -173,7 +184,9 @@ test('the pane lists every task in board order, done ones folded, on every surfa
   const prs = [{ url: 'https://github.com/o/r/pull/7', repo: 'o/r', number: 7, title: 'Seven', state: 'OPEN', isDraft: false, reviewDecision: '', checks: { pass: 1, fail: 0, pending: 0 }, verdict: '', checkedAt: '', error: '' }]
   const findings = [{ id: 'f1', title: 'Leak', detail: 'grows', location: 'a.ts:3', severity: 'high', status: 'open', taskId: null, by: 'claude', at: '2026-12-01T01:00:00.000Z' }]
   const decisions = [{ id: 'd1', sourceId: '', question: 'Ship now?', options: [{ label: 'Yes', effect: 'today' }, { label: 'No', effect: '' }], recommendation: 'Yes', status: 'open', answer: '', words: '', by: 'claude', isConfirmed: false, at: '2026-12-01T01:00:00.000Z', decidedAt: '' }]
-  const box = engine(on, tasks, JSON.stringify(board({ name: 'Board mod', order: ['4', '1'], goals, messages, prs, findings, decisions, plan: { path: '/cfg/plans/p.md', by: 'person' } })))
+  const agents = [{ id: 'r1', parentId: '', description: 'Review the pull', type: 'Explore', model: 'sonnet', effort: '', isolation: '', isBackground: true, name: '', status: 'running', startedAt: '', tokens: 2000, cwd: '/', seenAt: '2026-12-01T01:00:00.000Z', isRead: false }]
+  const box = engine(on, tasks, JSON.stringify(board({ name: 'Board mod', order: ['4', '1'], goals, messages, prs, findings, decisions, agents, plan: { path: '/cfg/plans/p.md', by: 'person' } })))
+  box.agentList.push({ id: 'r1', description: 'Review the pull', type: 'Explore', status: 'running', tokenCount: 2000 })
   box.write('/cfg/plans/p.md', '# Plan\n\n- [ ] step one\n')
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
 
@@ -226,6 +239,12 @@ test('the pane lists every task in board order, done ones folded, on every surfa
     await ui.press({ key: 'decision-d1' })
     expect(await ui.find({ key: 'decision-pick-0' })).toBeDefined()
     await ui.press({ key: 'decision-back' })
+    // The Subagents tab and a running agent.
+    await ui.press({ key: 'tab-agents' })
+    expect(await ui.drawn()).toMatchObject({ type: 'Box' })
+    await ui.press({ key: 'agent-r1' })
+    expect(await ui.find({ key: 'agent-message-r1' })).toBeDefined()
+    await ui.press({ key: 'agent-back' })
     await ui.press({ key: 'tab-tasks' })
     await ui.unmount()
   }
@@ -709,5 +728,58 @@ test('the person links a markdown file as the plan; Claude gets it in the defini
   await box.clock.advance(3000)
   // A linked plan is the person's: the definition goes and states it.
   expect(box.rows()[0]).toContain('Plan: /home/notes/plan.md (the person keeps it under the goals; read it for the steps and follow it)')
+  await ui.unmount()
+})
+
+const AGENT_PR = 'https://github.com/example-org/example-app/pull/77'
+
+test("a subagent's gh pr create puts its PR on the board as the agent's; the Subagents tab shows its goal and report", async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  box.ghViews.set(AGENT_PR, { url: AGENT_PR, number: 77, title: 'Worker PR', state: 'OPEN', isDraft: false, reviewDecision: '', statusCheckRollup: [], reviews: [] })
+  box.convo.push({
+    role: 'assistant',
+    uuid: 'r1',
+    text: '',
+    toolUses: [{ tool_use_id: 'c1', tool: 'Agent', input: { description: 'Fix the pull', prompt: 'Fix the pull and open a PR', subagent_type: 'general-purpose', model: 'opus' }, agentId: 'a1', text: 'Opened #77' }],
+  })
+  box.agentConvos.set('a1', [{ role: 'assistant', uuid: 'a1-r1', text: '', toolUses: [{ tool_use_id: 'b1', tool: 'Bash', input: { command: 'gh pr create --fill' }, text: `${AGENT_PR}\n` }] }])
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'hi', turnId: 't1' })
+  await box.clock.settle()
+
+  expect((box.storedBoard()?.prs as Record<string, unknown>[])[0]).toMatchObject({ url: AGENT_PR, agentId: 'a1', title: 'Worker PR', state: 'OPEN' })
+  expect((box.storedBoard()?.agents as Record<string, unknown>[])[0]).toMatchObject({ id: 'a1', description: 'Fix the pull', status: 'completed', model: 'opus', isRead: true })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-prs' })
+  expect((await ui.find({ key: 'pr-example-org/example-app-77' }))?.text).toContain('by Fix the pull')
+  await ui.press({ key: 'tab-agents' })
+  await ui.press({ key: 'toggle-finished-agents' })
+  expect((await ui.find({ key: 'agent-a1' }))?.text).toContain('1 PR')
+  await ui.press({ key: 'agent-a1' })
+  expect((await ui.find({ type: 'Text', text: /#77 Worker PR/ }))?.text).toBe('#77 Worker PR')
+  expect(await ui.find({ type: 'Markdown', text: /Fix the pull and open a PR/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test("a running agent from the engine's list shows as running and takes a message; once it leaves the list it has ended", async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  box.agentList.push({ id: 'a2', description: 'Watch CI', type: 'Explore', status: 'running', model: 'sonnet', tokenCount: 12345 })
+  box.agentConvos.set('a2', [])
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-agents' })
+  expect((await ui.find({ key: 'agent-a2' }))?.text).toContain('12.3k tokens')
+  expect((await ui.find({ key: 'tab-agents' }))?.text).toContain('Subagents 1')
+  await ui.press({ key: 'agent-a2' })
+  await ui.input({ key: 'agent-message-a2', text: 'Stop after this check.' })
+  expect(box.sends).toHaveLength(1)
+  expect(box.sends[0]?.text).toBe('Stop after this check.')
+  await ui.press({ key: 'agent-back' })
+
+  box.agentList.length = 0
+  await ui.press({ key: 'refresh-agents' })
+  expect((box.storedBoard()?.agents as Record<string, unknown>[])[0]).toMatchObject({ id: 'a2', status: 'ended', isRead: true })
+  expect(await ui.find({ key: 'agent-a2' })).toBeUndefined()
   await ui.unmount()
 })

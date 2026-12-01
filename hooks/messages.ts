@@ -13,7 +13,7 @@ export type RowLike = {
   role: 'user' | 'assistant'
   text: string
   uuid?: string
-  toolUses: readonly { tool_use_id: string; tool: string; input: Record<string, unknown>; text?: string; isError?: true; result?: unknown }[]
+  toolUses: readonly { tool_use_id: string; tool: string; input: Record<string, unknown>; text?: string; isError?: true; result?: unknown; agentId?: string }[]
 }
 
 const attr = (attrs: string, name: string): string => new RegExp(`\\b${name}="([^"]*)"`).exec(attrs)?.[1] ?? ''

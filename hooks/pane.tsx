@@ -5,10 +5,12 @@
 // plain buttons; and the engine's own task list: ■ in progress, □ pending, ✓ done.
 import type { Color, ElementTable, RenderChildren } from 'claude-code'
 
-import type { BoardFile, Goal, Peer, PlanText, TaskRow, TaskStatus, View } from '../types'
+import type { AgentDetail, BoardFile, Goal, Peer, PlanText, TaskRow, TaskStatus, View } from '../types'
 import type { Move } from './board'
 import { waitingOn } from './messages'
 import { composeView, messageDetail, messagesView } from './pane-messages'
+import { agentDetail, agentsView } from './pane-agents'
+import { isLive } from './agents'
 import { decisionDetail, decisionsView } from './pane-decisions'
 import { planEditor, planSection } from './pane-plan'
 import { bugsView, findingEditor, prDetail, prsView } from './pane-work'
@@ -37,6 +39,8 @@ export type PaneModel = {
   rows: number
   // The plan file as last read.
   planText: PlanText | null
+  // The subagent detail last read.
+  agentDetail: AgentDetail | null
 }
 
 export type PaneActions = {
@@ -97,6 +101,11 @@ export type PaneActions = {
   reloadPlan: () => void
   unlinkPlan: () => void
   savePlan: (text: string) => void
+  openAgent: (id: string) => void
+  closeAgent: () => void
+  agentPage: (page: number) => void
+  messageAgent: (id: string, text: string) => void
+  refreshAgents: () => void
 }
 
 const STATUS_OPTIONS = (['pending', 'in_progress', 'completed'] as const).map(value => ({
@@ -132,6 +141,9 @@ export function boardPane(E: ElementTable, m: PaneModel, act: PaneActions) {
   } else if (m.view.tab === 'decisions') {
     const decision = m.view.decisionId === null ? undefined : m.board.decisions.find(x => x.id === m.view.decisionId)
     body = decision ? decisionDetail(E, m, act, decision) : decisionsView(E, m, act)
+  } else if (m.view.tab === 'agents') {
+    const agent = m.view.agentId === null ? undefined : m.board.agents.find(x => x.id === m.view.agentId)
+    body = agent ? agentDetail(E, m, act, agent) : agentsView(E, m, act)
   } else body = selected ? taskEditor(E, m, act, selected) : taskList(E, m, act)
 
   return (
@@ -196,6 +208,7 @@ function tabs(E: ElementTable, m: PaneModel, act: PaneActions) {
   const waiting = waitingOn(m.board.messages).length
   const openPrs = m.board.prs.filter(isOpenPr).length
   const openFindings = m.board.findings.filter(f => f.status === 'open').length
+  const runningAgents = m.board.agents.filter(a => isLive(a.status)).length
   const forPerson = m.board.decisions.filter(d => d.status === 'open' || toConfirm(d)).length
   const messageCount = [unread > 0 ? String(unread) : '', waiting > 0 ? `⧗${waiting}` : ''].filter(x => x !== '').join(' ')
   const tab = (id: View['tab'], label: string, count: string) => {
@@ -219,6 +232,7 @@ function tabs(E: ElementTable, m: PaneModel, act: PaneActions) {
         {tab('prs', 'PRs', openPrs > 0 ? String(openPrs) : '')}
         {tab('bugs', 'Bugs', openFindings > 0 ? String(openFindings) : '')}
         {tab('decisions', 'Decisions', forPerson > 0 ? `?${forPerson}` : '')}
+        {tab('agents', 'Subagents', runningAgents > 0 ? String(runningAgents) : '')}
       </Box>
       {m.isTerminal ? <Text dimColor>{'─'.repeat(Math.max(0, m.columns))}</Text> : null}
     </Box>

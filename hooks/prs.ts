@@ -26,10 +26,12 @@ export const newPr = (url: string, repo: string, number: number): PrEntry => ({
   verdict: '',
   checkedAt: '',
   error: '',
+  agentId: '',
 })
 
-// The PRs a `gh pr create` in these rows printed that the board does not track.
-export function prsFromRows(rows: readonly RowLike[], known: ReadonlySet<string>): PrEntry[] {
+// The PRs a `gh pr create` in these rows printed that the board does not track;
+// `agentId` names the subagent whose rows they are ('' for the main conversation).
+export function prsFromRows(rows: readonly RowLike[], known: ReadonlySet<string>, agentId = ''): PrEntry[] {
   const found: PrEntry[] = []
   for (const row of rows) {
     if (row.role !== 'assistant') continue
@@ -38,7 +40,7 @@ export function prsFromRows(rows: readonly RowLike[], known: ReadonlySet<string>
       if (use.tool !== 'Bash' || use.isError === true || typeof command !== 'string' || !/\bgh\s+pr\s+create\b/.test(command)) continue
       for (const pr of prUrlsIn(use.text ?? '')) {
         if (known.has(pr.url) || found.some(f => f.url === pr.url)) continue
-        found.push(newPr(pr.url, pr.repo, pr.number))
+        found.push({ ...newPr(pr.url, pr.repo, pr.number), agentId })
       }
     }
   }

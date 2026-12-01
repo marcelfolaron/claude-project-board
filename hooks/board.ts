@@ -1,5 +1,5 @@
 // Pure rules of the board: no `$`, so the tests call them directly.
-import type { BoardFile, Decision, Finding, Goal, MessageEntry, PendingChange, PrEntry, TaskRow, View } from '../types'
+import type { AgentEntry, BoardFile, Decision, Finding, Goal, MessageEntry, PendingChange, PrEntry, TaskRow, View } from '../types'
 import { isStanding, toConfirm } from './decisions'
 import { waitingOn } from './messages'
 
@@ -16,6 +16,7 @@ export const EMPTY_BOARD: BoardFile = {
   findings: [],
   decisions: [],
   plan: null,
+  agents: [],
   updatedAt: '',
 }
 
@@ -30,6 +31,8 @@ export const INITIAL_VIEW: View = {
   decisionId: null,
   decisionPage: 0,
   isEditingPlan: false,
+  agentId: null,
+  agentPage: 0,
   confirmDelete: null,
   showDone: false,
   showHandled: false,
@@ -64,6 +67,28 @@ function parsePr(p: Record<string, unknown>): PrEntry | null {
     verdict: str(p.verdict),
     checkedAt: str(p.checkedAt),
     error: str(p.error),
+    agentId: str(p.agentId),
+  }
+}
+
+function parseAgent(a: Record<string, unknown>): AgentEntry | null {
+  if (!isString(a.id) || a.id === '') return null
+  return {
+    id: a.id,
+    parentId: str(a.parentId),
+    description: str(a.description),
+    type: str(a.type),
+    model: str(a.model),
+    effort: str(a.effort),
+    isolation: str(a.isolation),
+    isBackground: a.isBackground === true,
+    name: str(a.name),
+    status: str(a.status),
+    startedAt: str(a.startedAt),
+    tokens: num(a.tokens),
+    cwd: str(a.cwd),
+    seenAt: str(a.seenAt),
+    isRead: a.isRead === true,
   }
 }
 
@@ -147,6 +172,7 @@ export function parseBoard(text: string, sessionId: string): BoardFile | null {
       isRecord(b.plan) && isString(b.plan.path) && b.plan.path !== ''
         ? { path: b.plan.path, by: b.plan.by === 'person' ? 'person' : 'plan-mode' }
         : null,
+    agents: listOf(b.agents, parseAgent),
     updatedAt: isString(b.updatedAt) ? b.updatedAt : '',
   }
 }

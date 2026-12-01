@@ -78,8 +78,9 @@ copy: a change there reaches a session at its next `/reload-plugins` or start, w
   words. The board reads messages from the conversation's own rows at each turn start and when the tab
   opens; it never holds or takes a delivery. Messages from before the board first ran are logged as
   handled.
-- **PRs.** The pull requests this session opened (the URL a `gh pr create` printed) and any you add by
-  URL, `owner/repo#12` or number. Each shows its state, draft, checks (passed, failed, pending), review
+- **PRs.** The pull requests this session opened (the URL a `gh pr create` printed, in the main
+  conversation or in one of its subagents, marked with the subagent) and any you add by URL,
+  `owner/repo#12` or number. Each shows its state, draft, checks (passed, failed, pending), review
   decision and the review bot's verdict line.
 
   ![The PRs tab with no open PR yet](docs/screenshots/prs.png)
@@ -89,6 +90,10 @@ copy: a change there reaches a session at its next `/reload-plugins` or start, w
 
   ![The Bugs tab with one open finding Claude noted](docs/screenshots/bugs.png)
 
+- **Subagents.** The agents this session spawned: running ones first, finished ones folded and
+  paged. Each shows its description, type, model, effort, status, tokens and the PRs it opened; the
+  detail shows its goal (the prompt it got) and its report, and a running one takes a message from
+  you. The board reads each subagent's own conversation until it stops, in the background.
 - **Decisions.** The session's decision log, the record of what you decided. Your answers to Claude's
   questions (AskUserQuestion) are logged by themselves. Claude logs a decision you gave in plain words
   with its `log_decision` tool, quoting you; it stays "to confirm" until you confirm it. Claude can
@@ -157,7 +162,10 @@ Fixed values in the code (`hooks/register.tsx`, `hooks/messages.ts`); change the
 - What Claude saw when it happened (whom the session waits on, open findings, the decision log) goes
   to Claude with the definition only after the rows the board read are gone, as after a compaction.
 - Questions answered before the session's last compaction are no longer in the conversation, so the
-  decision log cannot take them in.
+  decision log cannot take them in. The same holds for PRs opened before it, and for the goal and
+  report of a subagent whose Agent call it took.
+- The engine lists an agent only until a while after it ends; the board keeps its own record. An
+  agent that left the list while it looked live shows as "ended".
 
 ## Develop
 

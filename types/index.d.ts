@@ -54,7 +54,42 @@ export type PrEntry = {
   checkedAt: string
   // Why the last read failed; '' when it went through.
   error: string
+  // The subagent whose `gh pr create` opened it; '' for the main conversation
+  // or a PR the person added.
+  agentId: string
 }
+
+// A subagent of this session, as the board saw its Agent call and the engine
+// listed it. The engine drops a finished agent from its list after a while;
+// the board keeps the record.
+export type AgentEntry = {
+  id: string
+  // The agent that spawned it; '' for the main conversation.
+  parentId: string
+  description: string
+  // The subagent type (general-purpose, Explore, …).
+  type: string
+  model: string
+  effort: string
+  // worktree or remote, as the call asked; '' for neither.
+  isolation: string
+  isBackground: boolean
+  // What SendMessage addresses it by; '' for none.
+  name: string
+  // pending, running, waiting, idle, paused, completed, failed, killed; ended
+  // when it left the engine's list with no outcome seen; '' while unknown.
+  status: string
+  startedAt: string
+  tokens: number
+  cwd: string
+  seenAt: string
+  // True once the board read its conversation after it stopped running.
+  isRead: boolean
+}
+
+// What the Subagents tab shows for one agent on request: its Agent call's
+// prompt and final report, read from the conversation that spawned it.
+export type AgentDetail = { id: string; prompt: string; report: string; isFound: boolean }
 
 export type Severity = 'low' | 'medium' | 'high'
 
@@ -128,6 +163,7 @@ export type BoardFile = {
   findings: Finding[]
   decisions: Decision[]
   plan: PlanLink | null
+  agents: AgentEntry[]
   updatedAt: string
 }
 
@@ -138,7 +174,7 @@ export type PendingChange = { key: string; text: string }
 // A session or agent ListAgents listed.
 export type Peer = { name: string; ref: string; kind: string; status: string }
 
-export type Tab = 'tasks' | 'project' | 'messages' | 'prs' | 'bugs' | 'decisions'
+export type Tab = 'tasks' | 'project' | 'messages' | 'prs' | 'bugs' | 'decisions' | 'agents'
 
 export type View = {
   tab: Tab
@@ -160,6 +196,10 @@ export type View = {
   decisionPage: number
   // The Project tab shows the plan's editor instead of the tab.
   isEditingPlan: boolean
+  // The subagent whose detail shows.
+  agentId: string | null
+  // The page of finished subagents shown, 0 the newest.
+  agentPage: number
   // The task waiting for a second press on Delete.
   confirmDelete: string | null
   showDone: boolean
@@ -184,6 +224,10 @@ declare module 'claude-code' {
       rowsSeen: Shaped<string | null>
       // The plan file's text as last read.
       planText: Shaped<PlanText | null>
+      // The newest row read of each subagent's own conversation, by agent id.
+      agentRows: Shaped<Record<string, string>>
+      // The subagent detail last asked for.
+      agentDetail: Shaped<AgentDetail | null>
     }
   }
 }
