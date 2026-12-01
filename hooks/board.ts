@@ -18,6 +18,7 @@ export const EMPTY_BOARD: BoardFile = {
   plan: null,
   agents: [],
   isToolsNoteSent: false,
+  nudgedFor: '',
   updatedAt: '',
 }
 
@@ -175,6 +176,7 @@ export function parseBoard(text: string, sessionId: string): BoardFile | null {
         : null,
     agents: listOf(b.agents, parseAgent),
     isToolsNoteSent: b.isToolsNoteSent === true,
+    nudgedFor: str(b.nudgedFor),
     updatedAt: isString(b.updatedAt) ? b.updatedAt : '',
   }
 }
@@ -319,6 +321,25 @@ export function definitionText(board: BoardFile, tasks: readonly TaskRow[]): str
 // session would not know what the board's tools are for.
 export const TOOLS_NOTE =
   "This session's project board gives you two tools. If you see only their names, load them with ToolSearch (select:mcp__project-board__log_decision,mcp__project-board__note_finding). mcp__project-board__log_decision is the session's decision log: every time you ask the person to decide something, blocking or not, post it there too (the question, the options with what each does, your recommendation) and name its id in your chat question; when the person answers in chat, record the answer against that id with their exact words as `quote`. Answers given through AskUserQuestion are logged by the board itself. mcp__project-board__note_finding notes a bug or problem outside the current task, to fix later, without stopping your work."
+
+// The open tasks as one string: a nudge is sent once for each set of them.
+export const openTasksSignature = (tasks: readonly TaskRow[]): string =>
+  tasks
+    .filter(t => t.status !== 'completed')
+    .map(t => `${t.id}:${t.status}`)
+    .sort()
+    .join(',')
+
+// What the board says to a session that has sat idle with open tasks: the
+// board's own prompt, not the person's words.
+export function nudgeText(minutes: number, tasks: readonly TaskRow[], order: readonly string[]): string {
+  const open = displayOrder(tasks, order).filter(t => t.status !== 'completed')
+  return [
+    `The project board: this session has been idle for ${minutes} minutes, with no turn and no subagent running, and ${open.length} task${open.length === 1 ? ' is' : 's are'} still open:`,
+    ...open.map(t => `- #${t.id} [${t.status === 'in_progress' ? 'in progress' : 'pending'}] ${t.subject}`),
+    'Go on with them now. Start subagents in the background for work that can run on its own, and keep going here meanwhile. Leave a task that waits on the person (a decision, an answer, a deploy) and work on the others. If every open task waits on the person or on something outside this session, say so in one line and stop.',
+  ].join('\n')
+}
 
 export function deltaText(changes: readonly PendingChange[]): string {
   return ['Project board change by the person, in the project-board pane:', ...changes.map(c => `- ${c.text}`)].join('\n')

@@ -1,6 +1,6 @@
 {
   "name": "project-board",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "A sidebar pane for the session: every task (edit, reorder, add, delete), a project definition Claude reads again after each compaction, messages with other sessions, the session's PRs, findings for later, and its decision log",
   "author": {
     "name": "Marcel Folaron"
@@ -19,6 +19,13 @@
       "title": "Codex review marker",
       "description": "The PRs tab shows the `### ` line of the newest review whose text starts with this.",
       "default": "## Codex review"
+    },
+    "idle_nudge_minutes": {
+      "type": "number",
+      "title": "Nudge an idle session after (minutes)",
+      "description": "When the session has been idle this long (no turn, no background agent) and tasks are still open, the board tells it to go on with them, once for each set of open tasks. 0 turns it off.",
+      "default": 10,
+      "min": 0
     }
   }
 }

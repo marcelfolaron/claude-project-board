@@ -166,6 +166,9 @@ export type BoardFile = {
   agents: AgentEntry[]
   // True once Claude was told, in this session, what the board's tools are for.
   isToolsNoteSent: boolean
+  // The open tasks (ids and statuses) the last idle nudge named: no second
+  // nudge while they stand unchanged.
+  nudgedFor: string
   updatedAt: string
 }
 

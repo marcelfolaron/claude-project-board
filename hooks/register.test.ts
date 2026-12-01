@@ -76,6 +76,7 @@ function engine(on: On, tasks: Task[], boardText?: string, opts: { refuseRegiste
   on('session.id', () => ({ value: SID }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('session.state', (_, e) => ({ status: e.status }))
   let refusals = opts.refuseRegisters ?? 0
   let registers = 0
   on('command.register', () => {
@@ -826,4 +827,58 @@ test('opening the PRs tab reads the subagents first, so a PR a running agent ope
   await ui.press({ key: 'tab-prs' })
   expect((await ui.find({ key: 'pr-example-org/example-app-88' }))?.text).toContain('by Long worker')
   await ui.unmount()
+})
+
+const MINUTE = 60_000
+
+test('a session idle for the wait with open tasks and no agent running is told to go on, once per set of open tasks', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.session.state({ status: 'idle' })
+  await box.clock.advance(10 * MINUTE - 1)
+  expect(box.submits).toEqual([])
+  await box.clock.advance(1)
+  expect(box.submits).toHaveLength(1)
+  expect(box.submits[0]).toContain('idle for 10 minutes, with no turn and no subagent running, and 3 tasks are still open:')
+  expect(box.submits[0]).toContain('- #2 [in progress] Build the pane')
+  expect(box.submits[0]).toContain('Leave a task that waits on the person')
+
+  // The nudged turn runs and ends with the same open tasks: no second nudge.
+  await $.session.state({ status: 'busy' })
+  await $.session.state({ status: 'idle' })
+  await box.clock.advance(20 * MINUTE)
+  expect(box.submits).toHaveLength(1)
+
+  // The work moved a task: the next idle wait nudges again.
+  await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'completed' })
+  await $.session.state({ status: 'busy' })
+  await $.session.state({ status: 'idle' })
+  await box.clock.advance(10 * MINUTE)
+  expect(box.submits).toHaveLength(2)
+})
+
+test('busy or waiting on the person before the wait ends cancels the nudge; no open task, no nudge', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.session.state({ status: 'idle' })
+  await box.clock.advance(5 * MINUTE)
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  await box.clock.advance(30 * MINUTE)
+  expect(box.submits).toEqual([])
+})
+
+test('a session with no open task is not nudged', async ($, on) => {
+  const box = engine(on, [{ id: '1', subject: 'Done', status: 'completed' }])
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.session.state({ status: 'idle' })
+  await box.clock.advance(30 * MINUTE)
+  expect(box.submits).toEqual([])
+})
+
+test('idle_nudge_minutes 0 turns the nudge off', { options: { idle_nudge_minutes: 0 } }, async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.session.state({ status: 'idle' })
+  await box.clock.advance(60 * MINUTE)
+  expect(box.submits).toEqual([])
 })

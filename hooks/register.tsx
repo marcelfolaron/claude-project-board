@@ -24,6 +24,8 @@ import {
   deltaText,
   dropSent,
   hasTracked,
+  nudgeText,
+  openTasksSignature,
   TOOLS_NOTE,
   isBoardEmpty,
   moveGoal,
@@ -65,7 +67,7 @@ const LOG_DECISION_TOOL = /^mcp__project-board__log_decision$/
 
 // A shape tag changes with every change of the value's form, so a value stored
 // by an earlier load is declined, never read in the new form.
-const boardAtom = atom({ plugin: 'project-board', key: 'board' } as const, EMPTY_BOARD, { shape: 'board-6' })
+const boardAtom = atom({ plugin: 'project-board', key: 'board' } as const, EMPTY_BOARD, { shape: 'board-7' })
 const tasksAtom = atom({ plugin: 'project-board', key: 'tasks' } as const, [] as TaskRow[], { shape: 'tasks-1' })
 const viewAtom = atom({ plugin: 'project-board', key: 'view' } as const, INITIAL_VIEW, { shape: 'view-5' })
 const peersAtom = atom({ plugin: 'project-board', key: 'peers' } as const, [] as Peer[], { shape: 'peers-1' })
@@ -917,6 +919,33 @@ let isCommandRegistered = false
 // The tools registered in this load, by name: each one tried on its own.
 const registeredTools = new Set<string>()
 let isBoardStarted = false
+// What the session is doing, as `session.state` last said: a session starts
+// idle, and a load while it is busy or waiting raises that state again.
+let sessionStatus: 'busy' | 'waiting' | 'idle' = 'idle'
+let idleTimer: Timer | undefined
+// The idle wait before a nudge (the `idle_nudge_minutes` option); 0 turns it off.
+let idleNudgeMinutes = 0
+
+// Starts the wait while the session is idle; any other state cancels it.
+function armIdleNudge($: EngineInterface): void {
+  idleTimer?.cancel()
+  idleTimer = undefined
+  if (idleNudgeMinutes <= 0 || sessionStatus !== 'idle') return
+  idleTimer = $.clock.after(idleNudgeMinutes * 60_000, () => run($, nudgeIfIdle($), 'Nudging the idle session'))
+}
+
+// A session idle with open tasks and no subagent running is told to go on,
+// once for each set of open tasks: one that stays blocked is not asked again.
+async function nudgeIfIdle($: EngineInterface): Promise<void> {
+  if (sessionStatus !== 'idle') return
+  await refreshTasks($, true)
+  const tasks = await read($, tasksAtom)
+  const signature = openTasksSignature(tasks)
+  const board = await read($, boardAtom)
+  if (signature === '' || signature === board.nudgedFor) return
+  await changeBoard($, b => ({ ...b, nudgedFor: signature }))
+  await $.prompt.submit({ text: nudgeText(idleNudgeMinutes, tasks, board.order) })
+}
 
 // Registers `/board`, then loads the board and starts the poll, once per load.
 // A process that holds no session refuses the register ("no session is bound
@@ -957,12 +986,23 @@ async function startBoard($: EngineInterface): Promise<boolean> {
   $.clock.every(PR_REFRESH_MS, () => {
     void readShownPrs($)
   })
+  armIdleNudge($)
   return true
 }
 
 export const register: Register = (on, options) => {
   const marker = (options as Record<string, unknown>).codex_marker
   codexMarker = typeof marker === 'string' && marker.trim() !== '' ? marker : DEFAULT_CODEX_MARKER
+  const minutes = (options as Record<string, unknown>).idle_nudge_minutes
+  idleNudgeMinutes = typeof minutes === 'number' && Number.isFinite(minutes) ? minutes : 0
+
+  // Idle (no turn, no background agent), busy or waiting on the person: the
+  // idle nudge's wait runs only while idle.
+  on('session.state', ($, e, next) => {
+    sessionStatus = e.status
+    armIdleNudge($)
+    return next(e)
+  }).catch(($, e, next) => next(e))
 
   // Claude's note_finding: the finding goes on the board; Claude is told its id.
   on('tool.run', { tool: NOTE_FINDING_TOOL }, async ($, e) => {

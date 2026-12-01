@@ -104,6 +104,15 @@ copy: a change there reaches a session at its next `/reload-plugins` or start, w
   ![The Decisions tab: decisions Claude recorded, waiting for a confirm, and a decided one](docs/screenshots/decisions.png)
 
 
+## Idle nudge
+
+When a session has been idle (no turn and no background agent running, nothing waiting on you) for
+`idle_nudge_minutes` and tasks are still open, the board sends it one prompt: the open tasks, and
+to go on with them, starting background agents for work that can run on its own. A task that waits
+on you is left; if every open task waits on you or on something outside the session, Claude says so
+and stops. The board nudges once for each set of open tasks: a session that stays blocked is not
+asked again until a task changes. The prompt is the board's, not your words.
+
 ## What Claude gets
 
 The board reaches Claude only as notes it adds to the conversation (`$.session.append`), shown to
@@ -131,6 +140,7 @@ Subagents do not get the definition; only the main conversation does.
 | Option | Default | What it does |
 | --- | --- | --- |
 | `codex_marker` | `## Codex review` | The PRs tab shows the `### ` line of the newest review whose text starts with this. |
+| `idle_nudge_minutes` | `10` | How long a session sits idle with open tasks before the board tells it to go on. `0` turns it off. |
 
 ## Files
 
@@ -153,6 +163,7 @@ Fixed values in the code (`hooks/register.tsx`, `hooks/messages.ts`); change the
 | Message text kept | the first 500 characters; the whole message stays in the conversation |
 | PR status read | every 3 min while the PRs tab shows, when the tab opens, and on Refresh; merged and closed PRs are not read again |
 | Decision log | one per session; the log is the record; the decided list is paged to what fits the pane |
+| Idle nudge | after 10 minutes idle with open tasks (option `idle_nudge_minutes`), once per set of open tasks |
 
 ## Known limits
 
