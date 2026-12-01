@@ -5,11 +5,12 @@
 // plain buttons; and the engine's own task list: ■ in progress, □ pending, ✓ done.
 import type { Color, ElementTable, RenderChildren } from 'claude-code'
 
-import type { BoardFile, Goal, Peer, TaskRow, TaskStatus, View } from '../types'
+import type { BoardFile, Goal, Peer, PlanText, TaskRow, TaskStatus, View } from '../types'
 import type { Move } from './board'
 import { waitingOn } from './messages'
 import { composeView, messageDetail, messagesView } from './pane-messages'
 import { decisionDetail, decisionsView } from './pane-decisions'
+import { planEditor, planSection } from './pane-plan'
 import { bugsView, findingEditor, prDetail, prsView } from './pane-work'
 import { toConfirm } from './decisions'
 import { isOpenPr } from './prs'
@@ -34,6 +35,8 @@ export type PaneModel = {
   // The rows of the pane's room (the Pane's `scroll.bodyRows`): a page of
   // decisions is what fits.
   rows: number
+  // The plan file as last read.
+  planText: PlanText | null
 }
 
 export type PaneActions = {
@@ -88,6 +91,12 @@ export type PaneActions = {
   reopenDecision: (id: string) => void
   withdrawDecision: (id: string) => void
   decisionPage: (page: number) => void
+  linkPlan: (path: string) => void
+  editPlan: () => void
+  closePlan: () => void
+  reloadPlan: () => void
+  unlinkPlan: () => void
+  savePlan: (text: string) => void
 }
 
 const STATUS_OPTIONS = (['pending', 'in_progress', 'completed'] as const).map(value => ({
@@ -109,7 +118,7 @@ export function boardPane(E: ElementTable, m: PaneModel, act: PaneActions) {
   const goal = m.view.goalId === null ? undefined : m.board.goals.find(g => g.id === m.view.goalId)
   const message = m.view.messageId === null ? undefined : m.board.messages.find(x => x.id === m.view.messageId)
   let body
-  if (m.view.tab === 'project') body = goal ? goalEditor(E, m, act, goal) : projectView(E, m, act)
+  if (m.view.tab === 'project') body = goal ? goalEditor(E, m, act, goal) : m.view.isEditingPlan ? planEditor(E, m, act) : projectView(E, m, act)
   else if (m.view.tab === 'messages') {
     if (message) body = messageDetail(E, m, act, message)
     else if (m.view.composeTo !== null) body = composeView(E, m, act, m.view.composeTo)
@@ -407,6 +416,7 @@ function projectView(E: ElementTable, m: PaneModel, act: PaneActions) {
           onSubmit={text => act.addGoal(text)}
         />,
       ])}
+      {planSection(E, m, act)}
     </Box>
   )
 }

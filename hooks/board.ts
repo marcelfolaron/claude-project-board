@@ -15,6 +15,7 @@ export const EMPTY_BOARD: BoardFile = {
   prs: [],
   findings: [],
   decisions: [],
+  plan: null,
   updatedAt: '',
 }
 
@@ -28,6 +29,7 @@ export const INITIAL_VIEW: View = {
   findingId: null,
   decisionId: null,
   decisionPage: 0,
+  isEditingPlan: false,
   confirmDelete: null,
   showDone: false,
   showHandled: false,
@@ -141,14 +143,24 @@ export function parseBoard(text: string, sessionId: string): BoardFile | null {
     prs: listOf(b.prs, parsePr),
     findings: listOf(b.findings, parseFinding),
     decisions: listOf(b.decisions, parseDecision),
+    plan:
+      isRecord(b.plan) && isString(b.plan.path) && b.plan.path !== ''
+        ? { path: b.plan.path, by: b.plan.by === 'person' ? 'person' : 'plan-mode' }
+        : null,
     updatedAt: isString(b.updatedAt) ? b.updatedAt : '',
   }
 }
 
 // True when the board holds nothing the person set: no name, background,
-// goals or task order.
+// goals, task order or plan they linked.
 export function isBoardEmpty(board: BoardFile): boolean {
-  return board.name.trim() === '' && board.background.trim() === '' && board.goals.length === 0 && board.order.length === 0
+  return (
+    board.name.trim() === '' &&
+    board.background.trim() === '' &&
+    board.goals.length === 0 &&
+    board.order.length === 0 &&
+    board.plan?.by !== 'person'
+  )
 }
 
 const byId = (a: TaskRow, b: TaskRow): number => Number(a.id) - Number(b.id) || a.id.localeCompare(b.id)
@@ -223,7 +235,10 @@ export const openFindings = (board: BoardFile): Finding[] => board.findings.filt
 // pane: whom the session waits on, the open findings, and the decision log.
 // A board holding only this sends it once a compaction may have taken it.
 export const hasTracked = (board: BoardFile): boolean =>
-  waitingOn(board.messages).length > 0 || openFindings(board).length > 0 || board.decisions.some(d => d.status !== 'withdrawn')
+  waitingOn(board.messages).length > 0 ||
+  openFindings(board).length > 0 ||
+  board.decisions.some(d => d.status !== 'withdrawn') ||
+  board.plan?.by === 'plan-mode'
 
 const decisionLine = (d: Decision): string => {
   const what = d.question !== '' ? `${d.question} → ${d.answer}` : d.answer
@@ -244,6 +259,7 @@ export function definitionText(board: BoardFile, tasks: readonly TaskRow[]): str
     lines.push('Goals:')
     for (const goal of board.goals) lines.push(`- [${goal.isDone ? 'x' : ' '}] ${goal.text}`)
   }
+  if (board.plan?.by === 'person') lines.push(`Plan: ${board.plan.path} (the person keeps it under the goals; read it for the steps and follow it)`)
   if (board.order.length > 0) {
     const open = openOrder(tasks, board.order)
     if (open.length > 0) lines.push(`Task order the person set (top first, work in this order): ${open.join(', ')}`)
@@ -257,8 +273,10 @@ export function definitionText(board: BoardFile, tasks: readonly TaskRow[]): str
   const findings = openFindings(board)
   const unconfirmed = board.decisions.filter(toConfirm)
   const asked = board.decisions.filter(d => d.status === 'open')
-  if (waiting.length > 0 || findings.length > 0 || unconfirmed.length > 0 || asked.length > 0) {
+  const planModeFile = board.plan?.by === 'plan-mode' ? board.plan.path : ''
+  if (waiting.length > 0 || findings.length > 0 || unconfirmed.length > 0 || asked.length > 0 || planModeFile !== '') {
     lines.push('Tracked by the board from this conversation (not the person\'s words):')
+    if (planModeFile !== '') lines.push(`- the plan file plan mode wrote: ${planModeFile}`)
     for (const w of waiting) lines.push(`- waiting on a reply from ${w.peer} to the message sent ${w.at}: ${quote(firstLine(w.text))}`)
     for (const f of findings) lines.push(`- open finding ${f.id} (${f.severity}): ${f.title}${f.location !== '' ? ` at ${f.location}` : ''}`)
     for (const d of unconfirmed) lines.push(`- decision ${d.id}, recorded by Claude, not yet confirmed by the person: ${d.question} → ${d.answer}`)

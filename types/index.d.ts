@@ -102,6 +102,14 @@ export type Decision = {
   decidedAt: string
 }
 
+// The session's plan, shown under the goals on the Project tab: the file plan
+// mode wrote (found in the conversation), or a markdown file the person linked.
+export type PlanLink = { path: string; by: 'plan-mode' | 'person' }
+
+// The plan file as last read, for the pane: its text and the time it was
+// changed, so a save can refuse when the file changed since.
+export type PlanText = { path: string; text: string; mtimeMs: number; error: string }
+
 // <configDir>/plugins/data/project-board/<sessionId>.json: one writer (this
 // session), the truth across reloads, resumes and accounts. Version 1 files are
 // read and upgraded; a later version is declined and left as it is.
@@ -119,6 +127,7 @@ export type BoardFile = {
   prs: PrEntry[]
   findings: Finding[]
   decisions: Decision[]
+  plan: PlanLink | null
   updatedAt: string
 }
 
@@ -149,6 +158,8 @@ export type View = {
   decisionId: string | null
   // The page of decided entries shown, 0 the newest.
   decisionPage: number
+  // The Project tab shows the plan's editor instead of the tab.
+  isEditingPlan: boolean
   // The task waiting for a second press on Delete.
   confirmDelete: string | null
   showDone: boolean
@@ -171,6 +182,8 @@ declare module 'claude-code' {
       peers: Shaped<Peer[]>
       // The newest conversation row the board has read; the next read starts after it.
       rowsSeen: Shaped<string | null>
+      // The plan file's text as last read.
+      planText: Shaped<PlanText | null>
     }
   }
 }

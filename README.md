@@ -63,8 +63,11 @@ copy: a change there reaches a session at its next `/reload-plugins` or start, w
   task to edit its title, description and status, to move it (Top, Up, Down) or to delete it. Type in
   "Add" to make a task. The board changes tasks only through the engine's `TaskCreate` and
   `TaskUpdate`, so the engine's own list stays correct.
-- **Project.** Name, background and goals of the session. When you save the name, the board also
-  renames the session (`/rename`).
+- **Project.** Name, background and goals of the session, and its plan. When you save the name, the
+  board also renames the session (`/rename`). The plan shows under the goals as markdown: the file
+  Claude wrote in plan mode, found by itself, or a markdown file you link. "Edit" opens it in a
+  field; "save" writes the file, unless it changed on disk since you opened it (then nothing is
+  written and your text stays in the field).
 
   ![The Project tab: name, background and goals](docs/screenshots/project.png)
 
@@ -101,13 +104,13 @@ copy: a change there reaches a session at its next `/reload-plugins` or start, w
 The board reaches Claude only as notes it adds to the conversation (`$.session.append`), shown to
 Claude as "Note from the project-board plugin, not from the user".
 
-- **The definition:** the name, background, goals and task order you set, your standing decisions,
+- **The definition:** the name, background, goals, plan file and task order you set, your standing decisions,
   and, under a separate label, what the board tracked from the conversation (whom the session waits
   on, open findings, open or unconfirmed decisions). It is sent at the first turn after you set
   something on the Project tab, and again at the next turn when a compaction removed it.
 - **Change notes:** what you change in the pane goes as one note, 3 s after your last change: a new
   task, a description with its full text, a new background, a reply you sent, a PR you added, a
-  decision you made.
+  decision you made, an edit of the plan (Claude is told to read the plan again).
 - **When:** a note waits for the session's next model request. In an idle session it goes with your
   next message; it does not show as a message in the transcript.
 - **Two tools:** `note_finding` (a bug for later) and `log_decision` (a decision you gave, or a

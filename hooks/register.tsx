@@ -14,7 +14,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
-import type { BoardFile, Decision, Finding, MessageEntry, PendingChange, Peer, PrEntry, TaskRow, TaskStatus, View } from '../types'
+import type { BoardFile, Decision, Finding, MessageEntry, PendingChange, Peer, PlanText, PrEntry, TaskRow, TaskStatus, View } from '../types'
 import {
   EMPTY_BOARD,
   INITIAL_VIEW,
@@ -41,6 +41,7 @@ import { clip, messagesFromRows, peersFromListing, replyTarget } from './message
 import type { RowLike } from './messages'
 import { boardPane } from './pane'
 import type { PaneActions } from './pane'
+import { expandHome, lineChanges, planFromRows } from './plan'
 import { DEFAULT_CODEX_MARKER, PR_VIEW_FIELDS, applyPrView, isOpenPr, newPr, prTarget, prsFromRows } from './prs'
 import { STATUS_LABEL, folderSignature, isTaskFileName, parseTaskFile, sameRows } from './tasks'
 
@@ -61,10 +62,11 @@ const LOG_DECISION_TOOL = /^mcp__project-board__log_decision$/
 
 // A shape tag changes with every change of the value's form, so a value stored
 // by an earlier load is declined, never read in the new form.
-const boardAtom = atom({ plugin: 'project-board', key: 'board' } as const, EMPTY_BOARD, { shape: 'board-3' })
+const boardAtom = atom({ plugin: 'project-board', key: 'board' } as const, EMPTY_BOARD, { shape: 'board-4' })
 const tasksAtom = atom({ plugin: 'project-board', key: 'tasks' } as const, [] as TaskRow[], { shape: 'tasks-1' })
-const viewAtom = atom({ plugin: 'project-board', key: 'view' } as const, INITIAL_VIEW, { shape: 'view-3' })
+const viewAtom = atom({ plugin: 'project-board', key: 'view' } as const, INITIAL_VIEW, { shape: 'view-4' })
 const peersAtom = atom({ plugin: 'project-board', key: 'peers' } as const, [] as Peer[], { shape: 'peers-1' })
+const planTextAtom = atom({ plugin: 'project-board', key: 'planText' } as const, null as PlanText | null, { shape: 'plan-text-1' })
 const rowsSeenAtom = atom({ plugin: 'project-board', key: 'rowsSeen' } as const, null as string | null, { shape: 'rows-seen-1' })
 const pendingAtom = atom({ plugin: 'project-board', key: 'pending' } as const, [] as PendingChange[], {
   shape: 'pending-1',
@@ -105,8 +107,10 @@ async function where($: EngineInterface) {
   const sessionId: string = await $.session.id()
   return {
     sessionId,
+    home,
     boardFile: `${configDir}/plugins/data/project-board/${sessionId}.json`,
     tasksDir: `${configDir}/tasks/${sessionId}`,
+    plansDir: `${configDir}/plans`,
   }
 }
 
@@ -238,6 +242,11 @@ async function scanNow($: EngineInterface): Promise<boolean> {
   const asked = decisionsFromRows(rows as RowLike[], at)
   if (asked.some(d => !held.decisions.some(x => x.sourceId === d.sourceId))) {
     await changeBoard($, b => ({ ...b, decisions: appendDecisions(b.decisions, asked) }))
+  }
+  const planPath = planFromRows(rows as RowLike[], (await where($)).plansDir)
+  if (planPath !== null && held.plan?.by !== 'person' && held.plan?.path !== planPath) {
+    await changeBoard($, b => (b.plan?.by === 'person' ? b : { ...b, plan: { path: planPath, by: 'plan-mode' } }))
+    await loadPlan($)
   }
   const prs = prsFromRows(rows as RowLike[], new Set(held.prs.map(pr => pr.url)))
   if (prs.length > 0) {
@@ -627,11 +636,96 @@ async function withdrawDecision($: EngineInterface, id: string): Promise<void> {
   if (d) await queueChange($, { key: `decision:${id}`, text: `the person withdrew decision ${id}: ${decisionText(d)}; it no longer stands` })
 }
 
+// Reads the plan file into the state the pane draws; a file that cannot be
+// read shows why.
+async function loadPlan($: EngineInterface): Promise<void> {
+  const plan = (await read($, boardAtom)).plan
+  if (plan === null) {
+    await update($, planTextAtom, () => null)
+    return
+  }
+  let text: PlanText
+  try {
+    const stat = await $.fs.stat(plan.path)
+    text = { path: plan.path, text: String(await $.fs.read(plan.path)), mtimeMs: stat.mtimeMs, error: '' }
+  } catch (error) {
+    text = { path: plan.path, text: '', mtimeMs: 0, error: `The plan file could not be read: ${errorText(error)}` }
+  }
+  await update($, planTextAtom, () => text)
+}
+
+// Reads the plan again only when the file changed since the last read.
+async function refreshPlan($: EngineInterface): Promise<void> {
+  const plan = (await read($, boardAtom)).plan
+  const held = await read($, planTextAtom)
+  if (plan === null) return
+  if (held !== null && held.path === plan.path && held.error === '') {
+    const stat = await $.fs.stat(plan.path).catch(() => null)
+    if (stat !== null && stat.mtimeMs === held.mtimeMs) return
+  }
+  await loadPlan($)
+}
+
+async function linkPlan($: EngineInterface, typed: string): Promise<void> {
+  if (typed.trim() === '') return
+  const path = expandHome(typed, (await where($)).home)
+  const stat = await $.fs.stat(path).catch(() => null)
+  if (stat === null || stat.kind !== 'file') {
+    await showNotice($, `No file at ${path}.`)
+    return
+  }
+  drafts.delete('plan-path')
+  await changeBoard($, b => ({ ...b, plan: { path, by: 'person' } }))
+  await loadPlan($)
+  await showNotice($, '')
+  await queueChange($, { key: 'board:plan', text: `the person linked the plan file ${path} on the board; read it for the steps` })
+}
+
+async function unlinkPlan($: EngineInterface): Promise<void> {
+  const plan = (await read($, boardAtom)).plan
+  if (plan === null) return
+  await changeBoard($, b => ({ ...b, plan: null }))
+  await update($, planTextAtom, () => null)
+  await queueChange($, { key: 'board:plan', text: `the person unlinked the plan file ${plan.path} from the board` })
+}
+
+async function editPlan($: EngineInterface): Promise<void> {
+  await loadPlan($)
+  drafts.delete('plan-text')
+  await update($, viewAtom, v => ({ ...v, isEditingPlan: true }))
+}
+
+// Writes the person's text over the plan file, unless the file changed since
+// it was read for the editor: then nothing is written and the text stays in
+// the field.
+async function savePlan($: EngineInterface, text: string): Promise<void> {
+  const plan = (await read($, boardAtom)).plan
+  const held = await read($, planTextAtom)
+  if (plan === null || held === null || held.path !== plan.path) return
+  const stat = await $.fs.stat(plan.path).catch(() => null)
+  if (stat === null || stat.mtimeMs !== held.mtimeMs) {
+    await showNotice($, 'The plan file changed since you opened it, so your edit was not saved. Your text stays in the field: copy what you need, then Cancel and Edit to start from the new file.')
+    return
+  }
+  await $.fs.write(plan.path, text)
+  const after = await $.fs.stat(plan.path)
+  await update($, planTextAtom, () => ({ path: plan.path, text, mtimeMs: after.mtimeMs, error: '' }))
+  drafts.delete('plan-text')
+  await update($, viewAtom, v => ({ ...v, isEditingPlan: false }))
+  await showNotice($, '')
+  const changed = lineChanges(held.text, text)
+  await queueChange($, {
+    key: 'plan:edit',
+    text: `the person edited the plan ${plan.path} in the board pane (${changed.added} lines added, ${changed.removed} removed); read it again before you go on`,
+  })
+}
+
 // A tab shows its list; the Messages tab reads what is new as it opens, and
 // the PRs tab reads the open PRs. Each tab starts with its folds closed.
 async function switchTab($: EngineInterface, tab: View['tab']): Promise<void> {
-  await update($, viewAtom, v => ({ ...v, tab, taskId: null, goalId: null, messageId: null, composeTo: null, prUrl: null, findingId: null, decisionId: null, decisionPage: 0, showHandled: false, confirmDelete: null }))
+  await update($, viewAtom, v => ({ ...v, tab, taskId: null, goalId: null, messageId: null, composeTo: null, prUrl: null, findingId: null, decisionId: null, decisionPage: 0, isEditingPlan: false, showHandled: false, confirmDelete: null }))
   if (tab === 'messages') await refreshMessages($)
+  if (tab === 'project') await refreshPlan($)
   if (tab === 'prs') await readPrs($, openPrUrls(await read($, boardAtom)))
 }
 
@@ -811,6 +905,7 @@ export const register: Register = (on, options) => {
       let wereRowsDropped = false
       try {
         wereRowsDropped = await scanRows($)
+        await refreshPlan($)
       } catch (error) {
         await showNotice($, `Reading the messages failed: ${errorText(error)}`)
       }
@@ -896,6 +991,15 @@ export const register: Register = (on, options) => {
       reopenDecision: id => run($, reopenDecision($, id), 'Reopening the decision'),
       withdrawDecision: id => run($, withdrawDecision($, id), 'Withdrawing the decision'),
       decisionPage: page => run($, update($, viewAtom, v => ({ ...v, decisionPage: Math.max(0, page) })), 'Turning the page'),
+      linkPlan: path => run($, linkPlan($, path), 'Linking the plan'),
+      editPlan: () => run($, editPlan($), 'Opening the plan'),
+      closePlan: () => {
+        drafts.delete('plan-text')
+        run($, update($, viewAtom, v => ({ ...v, isEditingPlan: false })), 'Going back')
+      },
+      reloadPlan: () => run($, loadPlan($), 'Reading the plan'),
+      unlinkPlan: () => run($, unlinkPlan($), 'Unlinking the plan'),
+      savePlan: text => run($, savePlan($, text), 'Saving the plan'),
     }
     const model = {
       board,
@@ -907,6 +1011,7 @@ export const register: Register = (on, options) => {
       isTerminal: e.surface === 'terminal',
       peers: await read($, peersAtom),
       rows: e.props.scroll.bodyRows,
+      planText: await read($, planTextAtom),
     }
     return boardPane(E, model, act)
   })

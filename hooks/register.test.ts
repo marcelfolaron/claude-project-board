@@ -45,10 +45,12 @@ const board = (fields: Record<string, unknown>) => ({
 // the engine does, the conversation's rows, a compaction that drops rows.
 function engine(on: On, tasks: Task[], boardText?: string, opts: { refuseRegisters?: number } = {}) {
   const files = new Map<string, string>()
+  const mtimes = new Map<string, number>()
   let mtime = 1
   const write = (path: string, text: string) => {
     files.set(path, text)
     mtime += 1
+    mtimes.set(path, mtime)
   }
   for (const t of tasks) {
     write(`${TASKS}/${t.id}.json`, JSON.stringify({ description: '', activeForm: '', blocks: [], blockedBy: [], ...t }))
@@ -94,6 +96,10 @@ function engine(on: On, tasks: Task[], boardText?: string, opts: { refuseRegiste
     const text = files.get(e.path)
     if (text === undefined) throw new Error(`ENOENT: ${e.path}`)
     return { value: text }
+  })
+  on('fs.stat', (_, e) => {
+    if (!files.has(e.path)) throw new Error(`ENOENT: ${e.path}`)
+    return { value: { kind: 'file' as const, size: files.get(e.path)?.length ?? 0, mtimeMs: mtimes.get(e.path) ?? 0, isLink: false } }
   })
   on('fs.write', (_, e) => {
     write(e.path, e.text)
@@ -154,7 +160,7 @@ function engine(on: On, tasks: Task[], boardText?: string, opts: { refuseRegiste
 
   const rows = () => session.appended().map(row => row.message.content.map(b => String((b as { text?: string }).text)).join(''))
   const storedBoard = () => JSON.parse(files.get(BOARD_FILE) ?? 'null') as Record<string, unknown> | null
-  return { files, taskCalls, renames, dropped, session, clock, rows, storedBoard, registers: () => registers, convo, sends, submits, ghViews, ghCalls }
+  return { files, write, taskCalls, renames, dropped, session, clock, rows, storedBoard, registers: () => registers, convo, sends, submits, ghViews, ghCalls }
 }
 
 const taskKeys = async (ui: { findAll: (q: { type: string }) => Promise<{ key: string | undefined }[]> }) =>
@@ -167,7 +173,8 @@ test('the pane lists every task in board order, done ones folded, on every surfa
   const prs = [{ url: 'https://github.com/o/r/pull/7', repo: 'o/r', number: 7, title: 'Seven', state: 'OPEN', isDraft: false, reviewDecision: '', checks: { pass: 1, fail: 0, pending: 0 }, verdict: '', checkedAt: '', error: '' }]
   const findings = [{ id: 'f1', title: 'Leak', detail: 'grows', location: 'a.ts:3', severity: 'high', status: 'open', taskId: null, by: 'claude', at: '2026-12-01T01:00:00.000Z' }]
   const decisions = [{ id: 'd1', sourceId: '', question: 'Ship now?', options: [{ label: 'Yes', effect: 'today' }, { label: 'No', effect: '' }], recommendation: 'Yes', status: 'open', answer: '', words: '', by: 'claude', isConfirmed: false, at: '2026-12-01T01:00:00.000Z', decidedAt: '' }]
-  engine(on, tasks, JSON.stringify(board({ name: 'Board mod', order: ['4', '1'], goals, messages, prs, findings, decisions })))
+  const box = engine(on, tasks, JSON.stringify(board({ name: 'Board mod', order: ['4', '1'], goals, messages, prs, findings, decisions, plan: { path: '/cfg/plans/p.md', by: 'person' } })))
+  box.write('/cfg/plans/p.md', '# Plan\n\n- [ ] step one\n')
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
 
   for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
@@ -186,6 +193,10 @@ test('the pane lists every task in board order, done ones folded, on every surfa
     await ui.press({ key: 'back' })
     await ui.press({ key: 'tab-project' })
     expect(await ui.drawn()).toMatchObject({ type: 'Box' })
+    expect((await ui.find({ type: 'Text', text: /linked by you/ }))?.text).toContain('Plan')
+    await ui.press({ key: 'plan-edit' })
+    expect(await ui.find({ key: 'plan-text' })).toBeDefined()
+    await ui.press({ key: 'plan-back' })
     await ui.press({ key: 'goal-g1' })
     expect(await ui.drawn()).toMatchObject({ type: 'Box' })
     expect(await ui.find({ key: 'goal-done' })).toBeDefined()
@@ -646,5 +657,57 @@ test('the decided list is paged to what fits the pane, newest first', async ($, 
   // Past the last page it stays on the last.
   await ui.press({ key: 'decisions-older' })
   expect(await shown()).toEqual(['decision-d2', 'decision-d1'])
+  await ui.unmount()
+})
+
+const PLAN = '/cfg/plans/swirling-plan.md'
+
+test('the plan plan mode wrote shows under the goals; an edit saves it and Claude is told', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  box.write(PLAN, '# Plan\n\n- step one\n')
+  box.convo.push({ role: 'assistant', uuid: 'r1', text: '', toolUses: [{ tool_use_id: 'x1', tool: 'ExitPlanMode', input: {}, text: 'approved', result: { plan: '# Plan', isAgent: false, filePath: PLAN } }] })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'hi', turnId: 't1' })
+  expect(box.storedBoard()?.plan).toEqual({ path: PLAN, by: 'plan-mode' })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-project' })
+  expect((await ui.find({ type: 'Text', text: /from plan mode/ }))?.text).toContain('Plan')
+  await ui.press({ key: 'plan-edit' })
+  await ui.input({ key: 'plan-text', text: '# Plan\n\n- step one\n- step two\n' })
+  expect(box.files.get(PLAN)).toBe('# Plan\n\n- step one\n- step two\n')
+  await box.clock.advance(3000)
+  expect(box.rows()[0]).toContain(`the person edited the plan ${PLAN} in the board pane (1 lines added, 0 removed); read it again before you go on`)
+  await ui.unmount()
+})
+
+test('a plan changed on disk while open in the editor is not overwritten', async ($, on) => {
+  const box = engine(on, TASK_LIST, JSON.stringify(board({ plan: { path: PLAN, by: 'person' } })))
+  box.write(PLAN, 'first')
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-project' })
+  await ui.press({ key: 'plan-edit' })
+  // Claude rewrites the plan meanwhile.
+  box.write(PLAN, 'claude rewrote it')
+  await ui.input({ key: 'plan-text', text: 'my edit' })
+  expect(box.files.get(PLAN)).toBe('claude rewrote it')
+  expect((await ui.find({ type: 'Text', text: /changed since you opened it/ }))?.text).toContain('was not saved')
+  await ui.unmount()
+})
+
+test('the person links a markdown file as the plan; Claude gets it in the definition', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  box.write('/home/notes/plan.md', '# Mine')
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-project' })
+  await ui.input({ key: 'plan-path', text: '~/notes/missing.md' })
+  expect((await ui.find({ type: 'Text', text: /No file at/ }))?.text).toContain('/home/notes/missing.md')
+  await ui.input({ key: 'plan-path', text: '~/notes/plan.md' })
+  expect(box.storedBoard()?.plan).toEqual({ path: '/home/notes/plan.md', by: 'person' })
+  await box.clock.advance(3000)
+  // A linked plan is the person's: the definition goes and states it.
+  expect(box.rows()[0]).toContain('Plan: /home/notes/plan.md (the person keeps it under the goals; read it for the steps and follow it)')
   await ui.unmount()
 })
