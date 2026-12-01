@@ -658,9 +658,10 @@ test('log_decision asks; the person picks in the pane with words; a recorded one
   await ui.press({ key: 'decision-d2' })
   await ui.press({ key: 'decision-confirm' })
   expect((box.storedBoard()?.decisions as Record<string, unknown>[])[1]).toMatchObject({ isConfirmed: true })
-  await box.clock.advance(3000)
-  expect(box.rows()[0]).toContain('the person decided d1: "Page size?" → "Fit the pane". Their words: "whatever fits"')
-  expect(box.rows()[0]).toContain('the person confirmed decision d2: "Scope?" → "per session"')
+  // Each decision change goes at once, as its own note.
+  const notes = box.rows().join('\n')
+  expect(notes).toContain('the person decided d1: "Page size?" → "Fit the pane". Their words: "whatever fits"')
+  expect(notes).toContain('the person confirmed decision d2: "Scope?" → "per session"')
   await ui.unmount()
 })
 
@@ -908,4 +909,39 @@ test("search_decisions answers from the session's log; an empty query is refused
   })
   expect(await search({ tool: 'mcp__project-board__search_decisions', tool_use_id: 's2', query: 'deploy' })).toMatchObject({ result: expect.stringContaining('No decision') })
   expect(await search({ tool: 'mcp__project-board__search_decisions', tool_use_id: 's3', query: ' ' })).toMatchObject({ deny: 'Give the words to search for.' })
+})
+
+test('a decision change in the pane goes at once and starts one turn in an idle session, none in a busy one', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const logDecision = $.tool.run as unknown as (input: Record<string, unknown>) => Promise<unknown>
+  const ask = (n: number) => logDecision({ tool: 'mcp__project-board__log_decision', tool_use_id: `w${n}`, question: `Question ${n}?`, options: [{ label: 'A' }, { label: 'B' }] })
+  await ask(1)
+  await ask(2)
+  await ask(3)
+  await $.session.state({ status: 'idle' })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-decisions' })
+  await ui.press({ key: 'decision-d1' })
+  await ui.press({ key: 'decision-pick-0' })
+  // The note went without the 3 s wait, and one turn was asked for.
+  expect(box.rows().at(-1)).toContain('the person decided d1: "Question 1?" → "A"')
+  expect(box.submits).toEqual(['Decision d1 changed on the board (the board note says how). Say in a line or two what it changes for the work, then go on.'])
+  // A second press before that turn starts rides along with it.
+  await ui.press({ key: 'decision-d2' })
+  await ui.press({ key: 'decision-pick-1' })
+  expect(box.rows().at(-1)).toContain('the person decided d2')
+  expect(box.submits).toHaveLength(1)
+  // While a turn runs, the note goes and no turn is asked for.
+  await $.session.state({ status: 'busy' })
+  await ui.press({ key: 'decision-d3' })
+  await ui.press({ key: 'decision-pick-0' })
+  expect(box.rows().at(-1)).toContain('the person decided d3')
+  expect(box.submits).toHaveLength(1)
+  // Idle again: the next change asks for a turn again.
+  await $.session.state({ status: 'idle' })
+  await ui.press({ key: 'decision-d1' })
+  await ui.press({ key: 'decision-reopen' })
+  expect(box.submits).toHaveLength(2)
+  await ui.unmount()
 })

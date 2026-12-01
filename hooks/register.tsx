@@ -608,6 +608,30 @@ async function toggleFinding($: EngineInterface, id: string): Promise<void> {
   await queueChange($, { key: `finding:${id}:status`, text })
 }
 
+// Set once a wake is submitted, until the session is busy again: presses made
+// before that turn starts ride along with it.
+let isWakePending = false
+
+// A decision change in the pane reaches Claude at once: its note goes now, and
+// an idle session starts a turn to read it. A running turn reads the note at
+// its next step, so it starts none.
+async function decisionChanged($: EngineInterface, id: string, change: PendingChange): Promise<void> {
+  await queueChange($, change)
+  await flushChanges($)
+  if (sessionStatus !== 'idle' || isWakePending) return
+  isWakePending = true
+  try {
+    const submitted = await $.prompt.submit({
+      text: `Decision ${id} changed on the board (the board note says how). Say in a line or two what it changes for the work, then go on.`,
+      consent: 'Pressed a decision button in the board pane',
+    })
+    if ('drop' in submitted && submitted.drop !== undefined) isWakePending = false
+  } catch (error) {
+    isWakePending = false
+    throw error
+  }
+}
+
 async function changeDecision($: EngineInterface, id: string, change: (d: Decision) => Decision): Promise<Decision | undefined> {
   const board = await changeBoard($, b => ({ ...b, decisions: b.decisions.map(d => (d.id === id ? change(d) : d)) }))
   return board.decisions.find(d => d.id === id)
@@ -624,7 +648,7 @@ async function addDecision($: EngineInterface, text: string): Promise<void> {
   const fresh = { sourceId: '', question: '', options: [], recommendation: '', status: 'decided' as const, answer, words: answer, by: 'person' as const, isConfirmed: true, at, decidedAt: at }
   const board = await changeBoard($, b => ({ ...b, decisions: appendDecisions(b.decisions, [fresh]) }))
   const d = board.decisions.at(-1) as Decision
-  await queueChange($, { key: `decision:${d.id}`, text: `the person logged decision ${d.id}: ${quote(answer)}` })
+  await decisionChanged($, d.id, { key: `decision:${d.id}`, text: `the person logged decision ${d.id}: ${quote(answer)}` })
 }
 
 // The person answers an open question: an option, or words of their own.
@@ -637,24 +661,24 @@ async function decide($: EngineInterface, id: string, answer: string, words: str
   if (!d) return
   await update($, viewAtom, v => ({ ...v, decisionId: null }))
   const said = d.words !== '' && d.words !== d.answer ? `. Their words: ${quote(d.words)}` : ''
-  await queueChange($, { key: `decision:${id}`, text: `the person decided ${id}: ${decisionText(d)}${said}` })
+  await decisionChanged($, id, { key: `decision:${id}`, text: `the person decided ${id}: ${decisionText(d)}${said}` })
 }
 
 async function confirmDecision($: EngineInterface, id: string): Promise<void> {
   const d = await changeDecision($, id, x => ({ ...x, isConfirmed: true }))
-  if (d) await queueChange($, { key: `decision:${id}`, text: `the person confirmed decision ${id}: ${decisionText(d)}` })
+  if (d) await decisionChanged($, id, { key: `decision:${id}`, text: `the person confirmed decision ${id}: ${decisionText(d)}` })
 }
 
 // Decide again: back to an open question with the same options.
 async function reopenDecision($: EngineInterface, id: string): Promise<void> {
   const d = await changeDecision($, id, x => ({ ...x, status: 'open', answer: '', words: '', decidedAt: '' }))
-  if (d) await queueChange($, { key: `decision:${id}`, text: `the person reopened decision ${id}: ${quote(d.question !== '' ? d.question : d.id)}; it is open again` })
+  if (d) await decisionChanged($, id, { key: `decision:${id}`, text: `the person reopened decision ${id}: ${quote(d.question !== '' ? d.question : d.id)}; it is open again` })
 }
 
 async function withdrawDecision($: EngineInterface, id: string): Promise<void> {
   await update($, viewAtom, v => ({ ...v, decisionId: null }))
   const d = await changeDecision($, id, x => ({ ...x, status: 'withdrawn' }))
-  if (d) await queueChange($, { key: `decision:${id}`, text: `the person withdrew decision ${id}: ${decisionText(d)}; it no longer stands` })
+  if (d) await decisionChanged($, id, { key: `decision:${id}`, text: `the person withdrew decision ${id}: ${decisionText(d)}; it no longer stands` })
 }
 
 // Reads the plan file into the state the pane draws; a file that cannot be
@@ -1001,6 +1025,7 @@ export const register: Register = (on, options) => {
   // idle nudge's wait runs only while idle.
   on('session.state', ($, e, next) => {
     sessionStatus = e.status
+    if (e.status === 'busy') isWakePending = false
     armIdleNudge($)
     return next(e)
   }).catch(($, e, next) => next(e))

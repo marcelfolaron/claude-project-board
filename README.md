@@ -126,7 +126,9 @@ Claude as "Note from the project-board plugin, not from the user".
   task, a description with its full text, a new background, a reply you sent, a PR you added, a
   decision you made, an edit of the plan (Claude is told to read the plan again).
 - **When:** a note waits for the session's next model request. In an idle session it goes with your
-  next message; it does not show as a message in the transcript.
+  next message; it does not show as a message in the transcript. A decision you make, confirm,
+  reopen, withdraw or write in the Decisions tab goes at once, and an idle session starts a turn to
+  read it (one turn for a quick run of presses); a running turn reads it at its next step.
 - **Three tools:** `note_finding` (a bug for later), `log_decision` (a decision you gave, or a
   question for you) and `search_decisions` (looks up the session's decision log before Claude asks you
   something; every result says its status and who it is from). Claude Code lists them as `mcp__project-board__note_finding` and
