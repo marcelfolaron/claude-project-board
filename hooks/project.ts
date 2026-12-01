@@ -39,6 +39,13 @@ export function parseProjectLog(raw: unknown): ProjectDecision[] | 'newer' {
   return Array.isArray(raw.decisions) ? raw.decisions.filter(isRecord).map(parseEntry).filter((d): d is ProjectDecision => d !== null) : []
 }
 
+// A versioned store read as Claude Code 2.1.333 and later answer it; null for
+// 2.1.332's answer to the same call, the bare value, which carries no version.
+export function asVersionedRead(held: unknown): { value: unknown; version: number } | null {
+  if (!isRecord(held) || typeof held.version !== 'number' || !('value' in held)) return null
+  return { value: held.value, version: held.version }
+}
+
 // What goes back to the store: the entry as it was read, with this version's
 // form, the repository's name and the decisions.
 export function projectEntry(raw: unknown, repo: string, decisions: readonly ProjectDecision[]): Record<string, unknown> {

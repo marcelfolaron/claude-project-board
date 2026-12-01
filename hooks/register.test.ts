@@ -869,71 +869,10 @@ test('opening the PRs tab reads the subagents first, so a PR a running agent ope
 
 const MINUTE = 60_000
 
-test('a session idle for the wait with open tasks and no agent running is told to go on, once per set of open tasks', async ($, on) => {
-  const box = engine(on, TASK_LIST)
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  await $.session.state({ status: 'idle' })
-  await box.clock.advance(10 * MINUTE - 1)
-  expect(box.submits).toEqual([])
-  await box.clock.advance(1)
-  expect(box.submits).toHaveLength(1)
-  expect(box.submits[0]).toContain('idle for 10 minutes, with no turn and no subagent running, and 3 tasks are still open:')
-  expect(box.submits[0]).toContain('- #2 [in progress] Build the pane')
-  expect(box.submits[0]).toContain('Leave a task that waits on the person')
 
-  // The nudged turn runs and ends with the same open tasks: no second nudge.
-  await $.session.state({ status: 'busy' })
-  await $.session.state({ status: 'idle' })
-  await box.clock.advance(20 * MINUTE)
-  expect(box.submits).toHaveLength(1)
 
-  // The work moved a task: the next idle wait nudges again.
-  await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'completed' })
-  await $.session.state({ status: 'busy' })
-  await $.session.state({ status: 'idle' })
-  await box.clock.advance(10 * MINUTE)
-  expect(box.submits).toHaveLength(2)
-})
 
-test('busy or waiting on the person before the wait ends cancels the nudge; no open task, no nudge', async ($, on) => {
-  const box = engine(on, TASK_LIST)
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  await $.session.state({ status: 'idle' })
-  await box.clock.advance(5 * MINUTE)
-  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
-  await box.clock.advance(30 * MINUTE)
-  expect(box.submits).toEqual([])
-})
 
-test('a session with no open task is not nudged', async ($, on) => {
-  const box = engine(on, [{ id: '1', subject: 'Done', status: 'completed' }])
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  await $.session.state({ status: 'idle' })
-  await box.clock.advance(30 * MINUTE)
-  expect(box.submits).toEqual([])
-})
-
-test('idle_nudge_minutes 0 turns the nudge off', { options: { idle_nudge_minutes: 0 } }, async ($, on) => {
-  const box = engine(on, TASK_LIST)
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  await $.session.state({ status: 'idle' })
-  await box.clock.advance(60 * MINUTE)
-  expect(box.submits).toEqual([])
-})
-
-test('a new idle period waits the full time again: busy in between starts the wait over', async ($, on) => {
-  const box = engine(on, TASK_LIST)
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  await $.session.state({ status: 'idle' })
-  await box.clock.advance(5 * MINUTE)
-  await $.session.state({ status: 'busy' })
-  await $.session.state({ status: 'idle' })
-  // 11 minutes after the first idle, 6 into the second: no nudge yet.
-  await box.clock.advance(6 * MINUTE)
-  expect(box.submits).toEqual([])
-  await box.clock.advance(4 * MINUTE)
-  expect(box.submits).toHaveLength(1)
-})
 
 test("search_decisions answers from the session's log; an empty query is refused", async ($, on) => {
   const at = '2026-12-01T10:00:00.000Z'
@@ -948,40 +887,6 @@ test("search_decisions answers from the session's log; an empty query is refused
   expect(await search({ tool: 'mcp__project-board__search_decisions', tool_use_id: 's3', query: ' ' })).toMatchObject({ deny: 'Give the words to search for.' })
 })
 
-test('a decision change in the pane goes at once and starts one turn in an idle session, none in a busy one', async ($, on) => {
-  const box = engine(on, TASK_LIST)
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  const logDecision = $.tool.run as unknown as (input: Record<string, unknown>) => Promise<unknown>
-  const ask = (n: number) => logDecision({ tool: 'mcp__project-board__log_decision', tool_use_id: `w${n}`, question: `Question ${n}?`, options: [{ label: 'A' }, { label: 'B' }] })
-  await ask(1)
-  await ask(2)
-  await ask(3)
-  await $.session.state({ status: 'idle' })
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  await ui.press({ key: 'tab-decisions' })
-  await ui.press({ key: 'decision-d1' })
-  await ui.press({ key: 'decision-pick-0' })
-  // The note went without the 3 s wait, and one turn was asked for.
-  expect(box.rows().at(-1)).toContain('the person decided d1: "Question 1?" → "A"')
-  expect(box.submits).toEqual(['Decision d1 changed on the board (the board note says how). Say in a line or two what it changes for the work, then go on.'])
-  // A second press before that turn starts rides along with it.
-  await ui.press({ key: 'decision-d2' })
-  await ui.press({ key: 'decision-pick-1' })
-  expect(box.rows().at(-1)).toContain('the person decided d2')
-  expect(box.submits).toHaveLength(1)
-  // While a turn runs, the note goes and no turn is asked for.
-  await $.session.state({ status: 'busy' })
-  await ui.press({ key: 'decision-d3' })
-  await ui.press({ key: 'decision-pick-0' })
-  expect(box.rows().at(-1)).toContain('the person decided d3')
-  expect(box.submits).toHaveLength(1)
-  // Idle again: the next change asks for a turn again.
-  await $.session.state({ status: 'idle' })
-  await ui.press({ key: 'decision-d1' })
-  await ui.press({ key: 'decision-reopen' })
-  expect(box.submits).toHaveLength(2)
-  await ui.unmount()
-})
 
 const PROJECT_KEY = 'decisions:/repo/.git'
 const AT = '2026-12-01T10:00:00.000Z'

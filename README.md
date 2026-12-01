@@ -12,7 +12,7 @@ Everything on the board is per session: each session has its own board.
 
 | What | Why the board needs it | How to set or check it | Without it |
 | --- | --- | --- | --- |
-| Claude Code with mods (plugins with a hooks module) | The board is a mod | Built and tested on Claude Code 2.1.332 and 2.1.333. The mods API is early access and can change between releases. | The plugin does not load. |
+| Claude Code with mods (plugins with a hooks module) | The board is a mod | Loads on Claude Code 2.1.332 and later (checked with the 2.1.332 binary itself). The project decision log needs 2.1.333 or later (a versioned store); on 2.1.332 the pane says so. The mods API is early access and can change between releases. | The plugin does not load. |
 | **The task tools turned on** | The Tasks tab shows and edits the session's tasks through the engine's own `TaskCreate` and `TaskUpdate` | In `~/.claude/settings.json`: `"env": { "CLAUDE_CODE_ENABLE_TODO_TOOLS": "1" }`, set before the session starts. Claude Code leaves the task tools out on Opus 4.8, Sonnet 5, Fable 5 and newer models unless this is set (Claude Code changelog). | Claude makes no tasks, the Tasks tab stays empty, and "Add" shows the engine's refusal at the top of the pane. |
 | The fullscreen terminal interface | The pane docks as a sidebar at the right of the transcript | In `~/.claude/settings.json`: `"tui": "fullscreen"`. The terminal must be 110 columns or wider for the pane to dock. | The pane shows above the prompt instead of beside the transcript. |
 | GitHub CLI `gh`, logged in | The PRs tab reads each PR's status with `gh pr view` | `gh auth status`. `gh` runs in the session's folder, so a bare PR number names a PR of that folder's repository. | Each PR shows "⚠ last read failed"; its detail view gives the reason. |
@@ -116,6 +116,10 @@ copy: a change there reaches a session at its next `/reload-plugins` or start, w
 
 
 ## Idle nudge
+
+Off in 0.4.4: it needs the `session.state` event, which Claude Code 2.1.332 does not have, and a
+module that hooks an event its Claude Code does not know does not load at all. It comes back as a
+separate module of the plugin that only Claude Code 2.1.333 and later load.
 
 When a session has been idle (no turn and no background agent running, nothing waiting on you) for
 `idle_nudge_minutes` and tasks are still open, the board sends it one prompt: the open tasks, and

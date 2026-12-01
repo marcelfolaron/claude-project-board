@@ -41,7 +41,7 @@ import type { Move } from './board'
 import { agentCall, agentsFromRows, fromLive, isLive, mergeAgents } from './agents'
 import type { LiveAgent } from './agents'
 import { LOG_DECISION_SPEC, SEARCH_DECISIONS_SPEC, appendDecisions, decisionInput, decisionResultLine, decisionsFromRows, isStanding, projectResultLine, searchDecisions } from './decisions'
-import { fromSessionDecision, newProjectId, parsePinsTold, parseProjectLog, pinChangeText, pinRows, projectEntry, repoName } from './project'
+import { asVersionedRead, fromSessionDecision, newProjectId, parsePinsTold, parseProjectLog, pinChangeText, pinRows, projectEntry, repoName } from './project'
 import type { PinRow } from './project'
 import { NOTE_FINDING_SPEC, findingInput, findingTask, isSeverity, newFindingId } from './findings'
 import { clip, messagesFromRows, peersFromListing, replyTarget } from './messages'
@@ -322,7 +322,7 @@ async function loadProjectLog($: EngineInterface): Promise<ProjectLog> {
   const { key, repo } = await whereProject($)
   let log: ProjectLog
   try {
-    const held = await $.store.get(key, { isVersioned: true })
+    const held = await readVersioned($, key)
     const decisions = parseProjectLog(held.value)
     log =
       decisions === 'newer'
@@ -335,13 +335,32 @@ async function loadProjectLog($: EngineInterface): Promise<ProjectLog> {
   return log
 }
 
+// A store read with its version. Claude Code 2.1.332 has no versioned read
+// (it answers the bare value) and no conditional write: there the project log
+// is unavailable, never read as empty and never written over unchecked.
+async function readVersioned($: EngineInterface, key: string): Promise<{ value: unknown; version: number }> {
+  const read = asVersionedRead((await $.store.get(key, { isVersioned: true })) as unknown)
+  if (read === null) throw new Error('it needs Claude Code 2.1.333 or later; restart this session to update')
+  return read
+}
+
+// Submits a prompt that answers the person's press, as their turn where the
+// running Claude Code takes `consent` (2.1.333 and later), else as the board's.
+async function submitForPerson($: EngineInterface, text: string, consent: string): Promise<{ drop?: unknown }> {
+  try {
+    return (await $.prompt.submit({ text, consent })) as { drop?: unknown }
+  } catch {
+    return (await $.prompt.submit({ text })) as { drop?: unknown }
+  }
+}
+
 // Changes the project log: read, change, and write only if no other session
 // wrote since the read; else read again and redo the change. A log a later
 // board wrote is left as it is.
 async function changeProjectLog($: EngineInterface, change: (decisions: ProjectDecision[]) => ProjectDecision[]): Promise<ProjectDecision[]> {
   const { key, repo } = await whereProject($)
   for (;;) {
-    const held = await $.store.get(key, { isVersioned: true })
+    const held = await readVersioned($, key)
     const decisions = parseProjectLog(held.value)
     if (decisions === 'newer') throw new Error('the project log was written by a newer board and is left as it is; run /reload-plugins')
     const next = change(decisions)
@@ -719,11 +738,12 @@ async function wakeIfIdle($: EngineInterface, id: string): Promise<void> {
   if (sessionStatus !== 'idle' || isWakePending) return
   isWakePending = true
   try {
-    const submitted = await $.prompt.submit({
-      text: `Decision ${id} changed on the board (the board note says how). Say in a line or two what it changes for the work, then go on.`,
-      consent: 'Pressed a decision button in the board pane',
-    })
-    if ('drop' in submitted && submitted.drop !== undefined) isWakePending = false
+    const submitted = await submitForPerson(
+      $,
+      `Decision ${id} changed on the board (the board note says how). Say in a line or two what it changes for the work, then go on.`,
+      'Pressed a decision button in the board pane',
+    )
+    if (submitted.drop !== undefined) isWakePending = false
   } catch (error) {
     isWakePending = false
     throw error
@@ -1073,8 +1093,8 @@ async function askClaude($: EngineInterface, id: string): Promise<void> {
   const entry = (await read($, boardAtom)).messages.find(m => m.id === id)
   if (!entry) return
   const text = `Handle the message ${entry.peer} sent this session (the board saw it ${entry.at}); it is earlier in this conversation.`
-  const submitted = await $.prompt.submit({ text, consent: 'Pressed "Ask Claude to handle" in the board pane' })
-  if ('drop' in submitted && submitted.drop !== undefined) {
+  const submitted = await submitForPerson($, text, 'Pressed "Ask Claude to handle" in the board pane')
+  if (submitted.drop !== undefined) {
     await showNotice($, `The prompt was not sent: ${String(submitted.drop)}`)
     return
   }
@@ -1103,7 +1123,11 @@ const registeredTools = new Set<string>()
 let isBoardStarted = false
 // What the session is doing, as `session.state` last said: a session starts
 // idle, and a load while it is busy or waiting raises that state again.
-let sessionStatus: 'busy' | 'waiting' | 'idle' = 'idle'
+// 'unknown' until a `session.state` hook says otherwise. Claude Code 2.1.332
+// has no such event, and a module that hooks one it does not know does not
+// load at all, so this module hooks none: the idle nudge and the decision
+// wake, which need it, stay off.
+let sessionStatus: 'busy' | 'waiting' | 'idle' | 'unknown' = 'unknown'
 let idleTimer: Timer | undefined
 // The idle wait before a nudge (the `idle_nudge_minutes` option); 0 turns it off.
 let idleNudgeMinutes = 0
@@ -1199,12 +1223,6 @@ export const register: Register = (on, options) => {
 
   // Idle (no turn, no background agent), busy or waiting on the person: the
   // idle nudge's wait runs only while idle.
-  on('session.state', ($, e, next) => {
-    sessionStatus = e.status
-    if (e.status === 'busy') isWakePending = false
-    armIdleNudge($)
-    return next(e)
-  }).catch(($, e, next) => next(e))
 
   // Claude's note_finding: the finding goes on the board; Claude is told its id.
   on('tool.run', { tool: NOTE_FINDING_TOOL }, async ($, e) => {
