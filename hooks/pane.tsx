@@ -5,13 +5,13 @@
 // plain buttons; and the engine's own task list: ■ in progress, □ pending, ✓ done.
 import type { Color, ElementTable, RenderChildren } from 'claude-code'
 
-import type { AgentDetail, BoardFile, Goal, Peer, PlanText, TaskRow, TaskStatus, View } from '../types'
+import type { AgentDetail, BoardFile, Goal, Peer, PlanText, ProjectLog, TaskRow, TaskStatus, View } from '../types'
 import type { Move } from './board'
 import { waitingOn } from './messages'
 import { composeView, messageDetail, messagesView } from './pane-messages'
 import { agentDetail, agentsView } from './pane-agents'
 import { isLive } from './agents'
-import { decisionDetail, decisionsView } from './pane-decisions'
+import { decisionDetail, decisionsView, projectDecisionDetail } from './pane-decisions'
 import { planEditor, planSection } from './pane-plan'
 import { bugsView, findingEditor, prDetail, prsView } from './pane-work'
 import { toConfirm } from './decisions'
@@ -41,6 +41,8 @@ export type PaneModel = {
   planText: PlanText | null
   // The subagent detail last read.
   agentDetail: AgentDetail | null
+  // The project decision log as last read.
+  projectLog: ProjectLog | null
 }
 
 export type PaneActions = {
@@ -106,6 +108,13 @@ export type PaneActions = {
   agentPage: (page: number) => void
   messageAgent: (id: string, text: string) => void
   refreshAgents: () => void
+  moveToProject: (id: string) => void
+  addProjectDecision: (text: string) => void
+  openProjectDecision: (id: string) => void
+  closeProjectDecision: () => void
+  pinProject: (id: string, isPinned: boolean) => void
+  withdrawProject: (id: string, isWithdrawn: boolean) => void
+  projectPage: (page: number) => void
 }
 
 const STATUS_OPTIONS = (['pending', 'in_progress', 'completed'] as const).map(value => ({
@@ -140,7 +149,9 @@ export function boardPane(E: ElementTable, m: PaneModel, act: PaneActions) {
     body = finding ? findingEditor(E, m, act, finding) : bugsView(E, m, act)
   } else if (m.view.tab === 'decisions') {
     const decision = m.view.decisionId === null ? undefined : m.board.decisions.find(x => x.id === m.view.decisionId)
-    body = decision ? decisionDetail(E, m, act, decision) : decisionsView(E, m, act)
+    const projectDecision = m.view.projectDecisionId === null ? undefined : m.projectLog?.decisions.find(x => x.id === m.view.projectDecisionId)
+    if (projectDecision) body = projectDecisionDetail(E, m, act, projectDecision)
+    else body = decision ? decisionDetail(E, m, act, decision) : decisionsView(E, m, act)
   } else if (m.view.tab === 'agents') {
     const agent = m.view.agentId === null ? undefined : m.board.agents.find(x => x.id === m.view.agentId)
     body = agent ? agentDetail(E, m, act, agent) : agentsView(E, m, act)

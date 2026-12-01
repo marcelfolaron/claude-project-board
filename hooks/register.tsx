@@ -14,7 +14,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
-import type { AgentDetail, AgentEntry, BoardFile, Decision, Finding, MessageEntry, PendingChange, Peer, PlanText, PrEntry, TaskRow, TaskStatus, View } from '../types'
+import type { AgentDetail, AgentEntry, BoardFile, Decision, Finding, MessageEntry, PendingChange, Peer, PlanText, PrEntry, ProjectDecision, ProjectLog, TaskRow, TaskStatus, View } from '../types'
 import {
   EMPTY_BOARD,
   INITIAL_VIEW,
@@ -40,7 +40,9 @@ import {
 import type { Move } from './board'
 import { agentCall, agentsFromRows, fromLive, isLive, mergeAgents } from './agents'
 import type { LiveAgent } from './agents'
-import { LOG_DECISION_SPEC, SEARCH_DECISIONS_SPEC, appendDecisions, decisionInput, decisionResultLine, decisionsFromRows, searchDecisions } from './decisions'
+import { LOG_DECISION_SPEC, SEARCH_DECISIONS_SPEC, appendDecisions, decisionInput, decisionResultLine, decisionsFromRows, isStanding, projectResultLine, searchDecisions } from './decisions'
+import { fromSessionDecision, newProjectId, parsePinsTold, parseProjectLog, pinChangeText, pinRows, projectEntry, repoName } from './project'
+import type { PinRow } from './project'
 import { NOTE_FINDING_SPEC, findingInput, findingTask, isSeverity, newFindingId } from './findings'
 import { clip, messagesFromRows, peersFromListing, replyTarget } from './messages'
 import type { RowLike } from './messages'
@@ -68,13 +70,14 @@ const SEARCH_DECISIONS_TOOL = /^mcp__project-board__search_decisions$/
 
 // A shape tag changes with every change of the value's form, so a value stored
 // by an earlier load is declined, never read in the new form.
-const boardAtom = atom({ plugin: 'project-board', key: 'board' } as const, EMPTY_BOARD, { shape: 'board-7' })
+const boardAtom = atom({ plugin: 'project-board', key: 'board' } as const, EMPTY_BOARD, { shape: 'board-8' })
 const tasksAtom = atom({ plugin: 'project-board', key: 'tasks' } as const, [] as TaskRow[], { shape: 'tasks-1' })
-const viewAtom = atom({ plugin: 'project-board', key: 'view' } as const, INITIAL_VIEW, { shape: 'view-5' })
+const viewAtom = atom({ plugin: 'project-board', key: 'view' } as const, INITIAL_VIEW, { shape: 'view-6' })
 const peersAtom = atom({ plugin: 'project-board', key: 'peers' } as const, [] as Peer[], { shape: 'peers-1' })
 const planTextAtom = atom({ plugin: 'project-board', key: 'planText' } as const, null as PlanText | null, { shape: 'plan-text-1' })
 const agentRowsAtom = atom({ plugin: 'project-board', key: 'agentRows' } as const, {} as Record<string, string>, { shape: 'agent-rows-1' })
 const agentDetailAtom = atom({ plugin: 'project-board', key: 'agentDetail' } as const, null as AgentDetail | null, { shape: 'agent-detail-1' })
+const projectLogAtom = atom({ plugin: 'project-board', key: 'projectLog' } as const, null as ProjectLog | null, { shape: 'project-log-1' })
 const rowsSeenAtom = atom({ plugin: 'project-board', key: 'rowsSeen' } as const, null as string | null, { shape: 'rows-seen-1' })
 const pendingAtom = atom({ plugin: 'project-board', key: 'pending' } as const, [] as PendingChange[], {
   shape: 'pending-1',
@@ -274,18 +277,102 @@ async function scanNow($: EngineInterface): Promise<boolean> {
   return wasDropped
 }
 
-async function sendDefinition($: EngineInterface, board: BoardFile): Promise<boolean> {
+// `pins`: the pinned project decisions as read now, or null when the project
+// log could not be read: then none are stated, and the next turn's pin check
+// sends them, since nothing counts as told.
+async function sendDefinition($: EngineInterface, board: BoardFile, pins: readonly PinRow[] | null = null): Promise<boolean> {
   const tasks = await read($, tasksAtom)
+  const { repo } = await whereProject($)
+  const now = new Set((pins ?? []).map(p => p.id))
+  const unpinned = pins === null ? [] : parsePinsTold(board.pinsTold).filter(p => !now.has(p.id))
   const sent = (await $.session.append({
-    message: { type: 'user', content: [{ type: 'text', text: definitionText(board, tasks) }] },
+    message: { type: 'user', content: [{ type: 'text', text: definitionText(board, tasks, pins ?? [], repo, unpinned) }] },
   })) as { uuid?: string; deny?: string }
   if (sent.deny !== undefined || sent.uuid === undefined) {
     await showNotice($, `Claude was not sent the board: ${sent.deny ?? 'the append answered no row id'}`)
     return false
   }
   const definitionRow = sent.uuid
-  await changeBoard($, b => ({ ...b, definitionRow }))
+  const pinsTold = pins === null ? '' : JSON.stringify(pins)
+  await changeBoard($, b => ({ ...b, definitionRow, pinsTold }))
   return true
+}
+
+// Where this session's project log lives: one per repository, keyed by its git
+// common folder (worktrees share it), else by the session's folder.
+let projectWhere: { key: string; repo: string } | null = null
+
+async function whereProject($: EngineInterface): Promise<{ key: string; repo: string }> {
+  if (projectWhere !== null) return projectWhere
+  let dir = await $.session.cwd()
+  try {
+    const ran = await $.process.run(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'])
+    if (ran.exitCode === 0 && ran.stdout.trim() !== '') dir = ran.stdout.trim()
+  } catch {
+    // Not a repository, or no git: the session's folder names the project.
+  }
+  projectWhere = { key: `decisions:${dir}`, repo: repoName(dir) }
+  return projectWhere
+}
+
+// Reads the project log into the state the pane draws. A log a later board
+// wrote is not read, and a failed read says why: neither counts as empty.
+async function loadProjectLog($: EngineInterface): Promise<ProjectLog> {
+  const { key, repo } = await whereProject($)
+  let log: ProjectLog
+  try {
+    const held = await $.store.get(key, { isVersioned: true })
+    const decisions = parseProjectLog(held.value)
+    log =
+      decisions === 'newer'
+        ? { key, repo, decisions: [], error: 'The project log was written by a newer board: run /reload-plugins to read it.' }
+        : { key, repo, decisions, error: '' }
+  } catch (error) {
+    log = { key, repo, decisions: [], error: `The project log could not be read: ${errorText(error)}` }
+  }
+  await update($, projectLogAtom, () => log)
+  return log
+}
+
+// Changes the project log: read, change, and write only if no other session
+// wrote since the read; else read again and redo the change. A log a later
+// board wrote is left as it is.
+async function changeProjectLog($: EngineInterface, change: (decisions: ProjectDecision[]) => ProjectDecision[]): Promise<ProjectDecision[]> {
+  const { key, repo } = await whereProject($)
+  for (;;) {
+    const held = await $.store.get(key, { isVersioned: true })
+    const decisions = parseProjectLog(held.value)
+    if (decisions === 'newer') throw new Error('the project log was written by a newer board and is left as it is; run /reload-plugins')
+    const next = change(decisions)
+    const set = await $.store.set(key, projectEntry(held.value, repo, next), { ifVersion: held.version })
+    if (set.isSet) {
+      await update($, projectLogAtom, () => ({ key, repo, decisions: next, error: '' }))
+      return next
+    }
+  }
+}
+
+// The pinned project decisions as read now; null when the log could not be read.
+async function currentPins($: EngineInterface): Promise<PinRow[] | null> {
+  const log = await loadProjectLog($)
+  return log.error === '' ? pinRows(log.decisions) : null
+}
+
+// Tells Claude what changed in the pins since it was last told: pinned,
+// changed, unpinned or withdrawn, wherever it happened.
+async function sendPinChanges($: EngineInterface, pins: readonly PinRow[]): Promise<void> {
+  const board = await read($, boardAtom)
+  const { repo } = await whereProject($)
+  const text = pinChangeText(repo, parsePinsTold(board.pinsTold), pins)
+  if (text !== null) {
+    const sent = (await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } })) as { deny?: string }
+    if (sent.deny !== undefined) {
+      await showNotice($, `Claude was not sent the pinned decisions: ${sent.deny}`)
+      return
+    }
+  }
+  const pinsTold = JSON.stringify(pins)
+  if (pinsTold !== board.pinsTold) await changeBoard($, b => ({ ...b, pinsTold }))
 }
 
 // Sends what the person changed. Where Claude holds no live definition and the
@@ -349,10 +436,16 @@ async function syncNow($: EngineInterface, wereRowsDropped: boolean): Promise<vo
     await flushNow($)
     return
   }
+  const pins = await currentPins($)
   const board = await read($, boardAtom)
-  const needsDefinition = !isBoardEmpty(board) || (hasTracked(board) && (wereRowsDropped || board.definitionRow !== null))
-  if (!needsDefinition) return
-  if (!(await definitionIsLive($, board))) await sendDefinition($, board)
+  const hasPins = pins !== null && pins.length > 0
+  const needsDefinition = !isBoardEmpty(board) || hasPins || parsePinsTold(board.pinsTold).length > 0 || (hasTracked(board) && (wereRowsDropped || board.definitionRow !== null))
+  if (needsDefinition && !(await definitionIsLive($, board))) {
+    await sendDefinition($, board, pins)
+    return
+  }
+  // A failed read sends nothing: it is no proof that pins were withdrawn.
+  if (pins !== null) await sendPinChanges($, pins)
 }
 
 // The answer of a task call the pane made: true when it went through; a
@@ -618,6 +711,10 @@ let isWakePending = false
 async function decisionChanged($: EngineInterface, id: string, change: PendingChange): Promise<void> {
   await queueChange($, change)
   await flushChanges($)
+  await wakeIfIdle($, id)
+}
+
+async function wakeIfIdle($: EngineInterface, id: string): Promise<void> {
   if (sessionStatus !== 'idle' || isWakePending) return
   isWakePending = true
   try {
@@ -857,13 +954,72 @@ async function messageAgent($: EngineInterface, id: string, text: string): Promi
   await queueChange($, { key: `agent:${id}:message`, text: `the person sent subagent ${quote(agent.description || id)} a message from the pane:\n${words}` })
 }
 
+const projectText = (d: ProjectDecision): string => (d.question !== '' ? `${quote(d.question)} → ${quote(d.answer)}` : quote(d.answer))
+
+// A confirmed session decision goes to the project log: the project entry is
+// written first, then the session's entry is marked as moved (kept, so its
+// question is not logged again after a compaction).
+async function moveToProject($: EngineInterface, id: string): Promise<void> {
+  const board = await read($, boardAtom)
+  const d = board.decisions.find(x => x.id === id)
+  if (!d || !isStanding(d)) {
+    await showNotice($, 'Only a decision you made or confirmed can go to the project log.')
+    return
+  }
+  const from = board.name !== '' ? board.name : (await where($)).sessionId
+  let pid = ''
+  await changeProjectLog($, decisions => {
+    pid = newProjectId(decisions)
+    return [...decisions, fromSessionDecision(d, pid, from)]
+  })
+  await changeBoard($, b => ({ ...b, decisions: b.decisions.map(x => (x.id === id ? { ...x, movedTo: pid } : x)) }))
+  await update($, viewAtom, v => ({ ...v, decisionId: null }))
+  const { repo } = await whereProject($)
+  await decisionChanged($, pid, { key: `project:${pid}`, text: `the person moved decision ${id} to the project log of ${repo} as ${pid} (not pinned): ${projectText(fromSessionDecision(d, pid, from))}` })
+}
+
+async function addProjectDecision($: EngineInterface, text: string): Promise<void> {
+  const answer = text.trim()
+  if (answer === '') return
+  drafts.delete('add-project-decision')
+  const at = new Date(await $.clock.now()).toISOString()
+  const board = await read($, boardAtom)
+  const from = board.name !== '' ? board.name : (await where($)).sessionId
+  let pid = ''
+  await changeProjectLog($, decisions => {
+    pid = newProjectId(decisions)
+    const entry: ProjectDecision = { id: pid, question: '', options: [], recommendation: '', answer, words: answer, by: 'person', status: 'decided', isPinned: false, fromSession: from, sourceId: '', at, decidedAt: at }
+    return [...decisions, entry]
+  })
+  const { repo } = await whereProject($)
+  await decisionChanged($, pid, { key: `project:${pid}`, text: `the person logged project decision ${pid} for ${repo} (not pinned): ${quote(answer)}` })
+}
+
+// Pin, unpin, withdraw or restore a project decision. A change to what is
+// pinned goes to Claude as the pin note; any other as a board note.
+async function changeProjectDecision($: EngineInterface, id: string, change: (d: ProjectDecision) => ProjectDecision, what: string): Promise<void> {
+  const before = await read($, projectLogAtom)
+  const wasPinned = before?.decisions.find(d => d.id === id)?.isPinned === true
+  const decisions = await changeProjectLog($, ds => ds.map(d => (d.id === id ? change(d) : d)))
+  const d = decisions.find(x => x.id === id)
+  if (!d) return
+  if (wasPinned || d.isPinned) {
+    await sendPinChanges($, pinRows(decisions))
+    await wakeIfIdle($, id)
+    return
+  }
+  const { repo } = await whereProject($)
+  await decisionChanged($, id, { key: `project:${id}`, text: `the person ${what} project decision ${id} of ${repo}: ${projectText(d)}` })
+}
+
 // A tab shows its list; the Messages tab reads what is new as it opens, and
 // the PRs tab reads the open PRs. Each tab starts with its folds closed.
 async function switchTab($: EngineInterface, tab: View['tab']): Promise<void> {
-  await update($, viewAtom, v => ({ ...v, tab, taskId: null, goalId: null, messageId: null, composeTo: null, prUrl: null, findingId: null, decisionId: null, decisionPage: 0, isEditingPlan: false, agentId: null, agentPage: 0, showHandled: false, confirmDelete: null }))
+  await update($, viewAtom, v => ({ ...v, tab, taskId: null, goalId: null, messageId: null, composeTo: null, prUrl: null, findingId: null, decisionId: null, decisionPage: 0, isEditingPlan: false, agentId: null, agentPage: 0, projectDecisionId: null, projectPage: 0, showHandled: false, confirmDelete: null }))
   if (tab === 'messages') await refreshMessages($)
   if (tab === 'project') await refreshPlan($)
   if (tab === 'agents') await followAgents($, [])
+  if (tab === 'decisions') await loadProjectLog($)
   if (tab === 'prs') {
     // A subagent may have opened one since the last turn started.
     await followAgents($, [])
@@ -1069,10 +1225,15 @@ export const register: Register = (on, options) => {
   on('tool.run', { tool: SEARCH_DECISIONS_TOOL }, async ($, e) => {
     const query = String((e as unknown as Record<string, unknown>).query ?? '').trim()
     if (query === '') return { deny: 'Give the words to search for.' }
-    const found = searchDecisions((await read($, boardAtom)).decisions, query)
-    if (found.length === 0) return { result: `No decision in this session's log holds every word of ${JSON.stringify(query)}.` }
-    const head = found.length === 1 ? `1 decision in this session's log holds` : `${found.length} decisions in this session's log hold`
-    return { result: [`${head} ${JSON.stringify(query)}:`, ...found.map(decisionResultLine)].join('\n') }
+    const found = searchDecisions((await read($, boardAtom)).decisions.filter(d => d.movedTo === ''), query)
+    const project = await loadProjectLog($)
+    const inProject = searchDecisions(project.decisions, query)
+    const lines: string[] = []
+    if (found.length + inProject.length === 0) lines.push(`No decision in this session's log or the project log of ${project.repo} holds every word of ${JSON.stringify(query)}.`)
+    else lines.push(`${found.length + inProject.length} decision${found.length + inProject.length === 1 ? ' holds' : 's hold'} ${JSON.stringify(query)}:`)
+    lines.push(...found.map(decisionResultLine), ...inProject.map(d => projectResultLine(d, project.repo)))
+    if (project.error !== '') lines.push(`(${project.error})`)
+    return { result: lines.join('\n') }
   }).catch(() => ({ deny: 'The project board could not search the decisions.' }))
 
   on('session.start', async ($, e, next) => {
@@ -1198,6 +1359,14 @@ export const register: Register = (on, options) => {
       agentPage: page => run($, update($, viewAtom, v => ({ ...v, agentPage: Math.max(0, page) })), 'Turning the page'),
       messageAgent: (id, text) => run($, messageAgent($, id, text), 'Sending the message'),
       refreshAgents: () => run($, followAgents($, []), 'Reading the subagents'),
+      moveToProject: id => run($, moveToProject($, id), 'Moving the decision to the project log'),
+      addProjectDecision: text => run($, addProjectDecision($, text), 'Logging the project decision'),
+      openProjectDecision: id => run($, update($, viewAtom, v => ({ ...v, projectDecisionId: id })), 'Opening the project decision'),
+      closeProjectDecision: () => run($, update($, viewAtom, v => ({ ...v, projectDecisionId: null })), 'Going back'),
+      pinProject: (id, isPinned) => run($, changeProjectDecision($, id, d => ({ ...d, isPinned }), isPinned ? 'pinned' : 'unpinned'), 'Pinning the decision'),
+      withdrawProject: (id, isWithdrawn) =>
+        run($, changeProjectDecision($, id, d => ({ ...d, status: isWithdrawn ? 'withdrawn' : 'decided' }), isWithdrawn ? 'withdrew' : 'restored'), 'Changing the project decision'),
+      projectPage: page => run($, update($, viewAtom, v => ({ ...v, projectPage: Math.max(0, page) })), 'Turning the page'),
     }
     const model = {
       board,
@@ -1211,6 +1380,7 @@ export const register: Register = (on, options) => {
       rows: e.props.scroll.bodyRows,
       planText: await read($, planTextAtom),
       agentDetail: await read($, agentDetailAtom),
+      projectLog: await read($, projectLogAtom),
     }
     return boardPane(E, model, act)
   })

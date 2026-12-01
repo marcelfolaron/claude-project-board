@@ -1,6 +1,7 @@
 // Pure rules of the board: no `$`, so the tests call them directly.
 import type { AgentEntry, BoardFile, Decision, Finding, Goal, MessageEntry, PendingChange, PrEntry, TaskRow, View } from '../types'
 import { isStanding, toConfirm } from './decisions'
+import type { PinRow } from './project'
 import { waitingOn } from './messages'
 
 export const EMPTY_BOARD: BoardFile = {
@@ -19,6 +20,7 @@ export const EMPTY_BOARD: BoardFile = {
   agents: [],
   isToolsNoteSent: false,
   nudgedFor: '',
+  pinsTold: '',
   updatedAt: '',
 }
 
@@ -35,6 +37,8 @@ export const INITIAL_VIEW: View = {
   isEditingPlan: false,
   agentId: null,
   agentPage: 0,
+  projectDecisionId: null,
+  projectPage: 0,
   confirmDelete: null,
   showDone: false,
   showHandled: false,
@@ -131,6 +135,7 @@ function parseDecision(d: Record<string, unknown>): Decision | null {
     isConfirmed: d.isConfirmed === true,
     at: str(d.at),
     decidedAt: str(d.decidedAt),
+    movedTo: str(d.movedTo),
   }
 }
 
@@ -177,6 +182,7 @@ export function parseBoard(text: string, sessionId: string): BoardFile | null {
     agents: listOf(b.agents, parseAgent),
     isToolsNoteSent: b.isToolsNoteSent === true,
     nudgedFor: str(b.nudgedFor),
+    pinsTold: str(b.pinsTold),
     updatedAt: isString(b.updatedAt) ? b.updatedAt : '',
   }
 }
@@ -267,7 +273,7 @@ export const openFindings = (board: BoardFile): Finding[] => board.findings.filt
 export const hasTracked = (board: BoardFile): boolean =>
   waitingOn(board.messages).length > 0 ||
   openFindings(board).length > 0 ||
-  board.decisions.some(d => d.status !== 'withdrawn') ||
+  board.decisions.some(d => d.status !== 'withdrawn' && d.movedTo === '') ||
   board.plan?.by === 'plan-mode'
 
 const decisionLine = (d: Decision): string => {
@@ -277,7 +283,9 @@ const decisionLine = (d: Decision): string => {
 
 // The full definition: sent at the first turn that has one, and again when a
 // compaction dropped the row that carried it.
-export function definitionText(board: BoardFile, tasks: readonly TaskRow[]): string {
+// `unpinned`: pins Claude was told of that no longer stand, named so an
+// earlier note is not taken as still true.
+export function definitionText(board: BoardFile, tasks: readonly TaskRow[], pins: readonly PinRow[] = [], repo = '', unpinned: readonly PinRow[] = []): string {
   const lines = [
     isBoardEmpty(board)
       ? 'Project board of this session, from the project-board pane.'
@@ -298,6 +306,11 @@ export function definitionText(board: BoardFile, tasks: readonly TaskRow[]): str
   if (standing.length > 0) {
     lines.push("The person's decisions in this session (their decision log, the record; follow them, and ask before going against one):")
     for (const d of standing) lines.push(`- ${decisionLine(d)}`)
+  }
+  if (pins.length > 0 || unpinned.length > 0) {
+    lines.push(`The person's pinned project decisions for ${repo} (shared by every session of the project; follow them, and ask before going against one):`)
+    for (const pin of pins) lines.push(`- ${pin.line}`)
+    for (const gone of unpinned) lines.push(`- no longer pinned or withdrawn: ${gone.id} (${gone.line})`)
   }
   const waiting = waitingOn(board.messages)
   const findings = openFindings(board)

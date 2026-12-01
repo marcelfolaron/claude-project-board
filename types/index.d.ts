@@ -135,7 +135,36 @@ export type Decision = {
   isConfirmed: boolean
   at: string
   decidedAt: string
+  // The project decision it became when the person moved it to the project
+  // log ('' while it is the session's): kept, so its question is not logged again.
+  movedTo: string
 }
+
+// A decision in the project log: one log per repository (its git common
+// folder), shared by every session and worktree of it, kept in the plugin's
+// store. Only decisions the person confirmed are in it.
+export type ProjectDecision = {
+  // p1, p2, … in the order logged.
+  id: string
+  question: string
+  options: DecisionOption[]
+  recommendation: string
+  answer: string
+  words: string
+  by: 'question' | 'claude' | 'person'
+  status: 'decided' | 'withdrawn'
+  // Pinned decisions go to Claude in every session of the project.
+  isPinned: boolean
+  // The session it came from, by its board name or id.
+  fromSession: string
+  sourceId: string
+  at: string
+  decidedAt: string
+}
+
+// The project log as this session last read it, for the pane; `error` says
+// why it could not be read ('' when it was).
+export type ProjectLog = { key: string; repo: string; decisions: ProjectDecision[]; error: string }
 
 // The session's plan, shown under the goals on the Project tab: the file plan
 // mode wrote (found in the conversation), or a markdown file the person linked.
@@ -169,6 +198,10 @@ export type BoardFile = {
   // The open tasks (ids and statuses) the last idle nudge named: no second
   // nudge while they stand unchanged.
   nudgedFor: string
+  // The pinned project decisions Claude was last told of, as JSON of
+  // `{ id, line }` rows; '' when it was told none or the definition that
+  // carried them is gone.
+  pinsTold: string
   updatedAt: string
 }
 
@@ -205,6 +238,10 @@ export type View = {
   agentId: string | null
   // The page of finished subagents shown, 0 the newest.
   agentPage: number
+  // The project decision whose detail shows.
+  projectDecisionId: string | null
+  // The page of project decisions shown, 0 the newest.
+  projectPage: number
   // The task waiting for a second press on Delete.
   confirmDelete: string | null
   showDone: boolean
@@ -233,6 +270,8 @@ declare module 'claude-code' {
       agentRows: Shaped<Record<string, string>>
       // The subagent detail last asked for.
       agentDetail: Shaped<AgentDetail | null>
+      // The project decision log as last read.
+      projectLog: Shaped<ProjectLog | null>
     }
   }
 }

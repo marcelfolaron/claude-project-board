@@ -67,7 +67,7 @@ test("log_decision with an id records the person's chat answer to that entry, wi
 
 test('search: every word, any case, over question, answer, words and options; each result says where it stands', async () => {
   const at = '2026-12-01T10:00:00.000Z'
-  const base = { sourceId: '', options: [], recommendation: '', words: '', isConfirmed: true, at, decidedAt: at }
+  const base = { sourceId: '', options: [], recommendation: '', words: '', isConfirmed: true, at, decidedAt: at, movedTo: '' }
   const log = [
     { ...base, id: 'd1', question: 'Decision log scope?', answer: 'Per project', status: 'decided' as const, by: 'question' as const },
     { ...base, id: 'd2', question: 'Page size?', answer: 'Fit the pane', status: 'decided' as const, by: 'claude' as const, isConfirmed: false, words: 'make it pageable' },

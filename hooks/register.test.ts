@@ -115,6 +115,30 @@ function engine(on: On, tasks: Task[], boardText?: string, opts: { refuseRegiste
       .map(k => ({ name: k.slice(e.path.length + 1), kind: 'file' as const, isLink: false, size: files.get(k)?.length ?? 0, mtimeMs: mtime })),
   }))
   on('agent.list', () => ({ value: agentList as never }))
+  on('session.cwd', () => ({ value: '/repo/sub' }))
+  // The plugin's store, as the engine keeps it: a version per key, and a
+  // conditional write that lands only at the version it names. `beforeSet`
+  // stands for another session writing between a read and a write.
+  const store = new Map<string, unknown>()
+  const versions = new Map<string, number>()
+  const storeHooks: { beforeSet?: () => void; failGet?: boolean } = {}
+  const putStore = (key: string, value: unknown) => {
+    store.set(key, JSON.parse(JSON.stringify(value)))
+    versions.set(key, (versions.get(key) ?? 0) + 1)
+  }
+  on('store.get', (_, e) => {
+    if (storeHooks.failGet) throw new Error('the store is locked')
+    return e.isVersioned ? { value: store.get(e.key), version: versions.get(e.key) ?? 0 } : { value: store.get(e.key) }
+  })
+  on('store.set', (_, e) => {
+    const hook = storeHooks.beforeSet
+    storeHooks.beforeSet = undefined
+    hook?.()
+    const version = versions.get(e.key) ?? 0
+    if (e.ifVersion !== undefined && e.ifVersion !== version) return { value: { isSet: false, version } }
+    putStore(e.key, e.value)
+    return { value: e.ifVersion !== undefined ? { isSet: true, version: version + 1 } : undefined }
+  })
   on('session.messages', (_, e) => {
     if (e.agentId !== undefined) {
       const rows = agentConvos.get(e.agentId)
@@ -130,6 +154,7 @@ function engine(on: On, tasks: Task[], boardText?: string, opts: { refuseRegiste
     return { value: isLive ? [] : { deny: `no row ${e.after}` } }
   })
   on('process.run', (_, e) => {
+    if (e.argv[0] === 'git') return { value: { exitCode: 0, stdout: '/repo/.git\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     ghCalls.push([...e.argv])
     const view = ghViews.get(String(e.argv[3]))
     const ran = view ? { exitCode: 0, stdout: JSON.stringify(view), stderr: '' } : { exitCode: 1, stdout: '', stderr: 'no pull requests found\n' }
@@ -177,7 +202,7 @@ function engine(on: On, tasks: Task[], boardText?: string, opts: { refuseRegiste
   // The rows that carried the board's definition.
   const definitionRows = () => session.appended().filter(row => row.message.content.some(b => String((b as { text?: string }).text).startsWith('Project board of this session')))
   const storedBoard = () => JSON.parse(files.get(BOARD_FILE) ?? 'null') as Record<string, unknown> | null
-  return { allRows, definitionRows, agentConvos, agentList, files, write, taskCalls, renames, dropped, session, clock, rows, storedBoard, registers: () => registers, convo, sends, submits, ghViews, ghCalls }
+  return { store, putStore, storeHooks, allRows, definitionRows, agentConvos, agentList, files, write, taskCalls, renames, dropped, session, clock, rows, storedBoard, registers: () => registers, convo, sends, submits, ghViews, ghCalls }
 }
 
 const taskKeys = async (ui: { findAll: (q: { type: string }) => Promise<{ key: string | undefined }[]> }) =>
@@ -193,6 +218,7 @@ test('the pane lists every task in board order, done ones folded, on every surfa
   const agents = [{ id: 'r1', parentId: '', description: 'Review the pull', type: 'Explore', model: 'sonnet', effort: '', isolation: '', isBackground: true, name: '', status: 'running', startedAt: '', tokens: 2000, cwd: '/', seenAt: '2026-12-01T01:00:00.000Z', isRead: false }]
   const box = engine(on, tasks, JSON.stringify(board({ name: 'Board mod', order: ['4', '1'], goals, messages, prs, findings, decisions, agents, plan: { path: '/cfg/plans/p.md', by: 'person' } })))
   box.agentList.push({ id: 'r1', description: 'Review the pull', type: 'Explore', status: 'running', tokenCount: 2000 })
+  box.putStore('decisions:/repo/.git', { format: 1, repo: 'repo', decisions: [{ id: 'p1', question: 'Shared?', options: [], recommendation: '', answer: 'Yes', words: '', by: 'person', status: 'decided', isPinned: true, fromSession: 'x', sourceId: '', at: '2026-12-01T01:00:00.000Z', decidedAt: '2026-12-01T01:00:00.000Z' }] })
   box.write('/cfg/plans/p.md', '# Plan\n\n- [ ] step one\n')
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
 
@@ -245,6 +271,9 @@ test('the pane lists every task in board order, done ones folded, on every surfa
     await ui.press({ key: 'decision-d1' })
     expect(await ui.find({ key: 'decision-pick-0' })).toBeDefined()
     await ui.press({ key: 'decision-back' })
+    await ui.press({ key: 'project-p1' })
+    expect(await ui.find({ key: 'project-pin' })).toBeDefined()
+    await ui.press({ key: 'project-back' })
     // The Subagents tab and a running agent.
     await ui.press({ key: 'tab-agents' })
     expect(await ui.drawn()).toMatchObject({ type: 'Box' })
@@ -905,9 +934,9 @@ test("search_decisions answers from the session's log; an empty query is refused
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   const search = $.tool.run as unknown as (input: Record<string, unknown>) => Promise<unknown>
   expect(await search({ tool: 'mcp__project-board__search_decisions', tool_use_id: 's1', query: 'scope' })).toMatchObject({
-    result: "1 decision in this session's log holds \"scope\":\n- d1 [decided; the person's answer to a question; 2026-12-01] Decision log scope? → Per project",
+    result: "1 decision holds \"scope\":\n- d1 [decided; the person's answer to a question; 2026-12-01] Decision log scope? → Per project",
   })
-  expect(await search({ tool: 'mcp__project-board__search_decisions', tool_use_id: 's2', query: 'deploy' })).toMatchObject({ result: expect.stringContaining('No decision') })
+  expect(await search({ tool: 'mcp__project-board__search_decisions', tool_use_id: 's2', query: 'deploy' })).toMatchObject({ result: expect.stringContaining("No decision in this session's log or the project log of repo") })
   expect(await search({ tool: 'mcp__project-board__search_decisions', tool_use_id: 's3', query: ' ' })).toMatchObject({ deny: 'Give the words to search for.' })
 })
 
@@ -944,4 +973,149 @@ test('a decision change in the pane goes at once and starts one turn in an idle 
   await ui.press({ key: 'decision-reopen' })
   expect(box.submits).toHaveLength(2)
   await ui.unmount()
+})
+
+const PROJECT_KEY = 'decisions:/repo/.git'
+const AT = '2026-12-01T10:00:00.000Z'
+const sessionDecision = (id: string, by: string, isConfirmed: boolean) => ({
+  id,
+  sourceId: by === 'question' ? `q-${id}#0` : '',
+  question: `Question ${id}?`,
+  options: [],
+  recommendation: '',
+  status: 'decided',
+  answer: `Answer ${id}`,
+  words: '',
+  by,
+  isConfirmed,
+  at: AT,
+  decidedAt: AT,
+  movedTo: '',
+})
+const projectDecision = (id: string, isPinned: boolean, status = 'decided') => ({
+  id,
+  question: `Project ${id}?`,
+  options: [],
+  recommendation: '',
+  answer: `Yes ${id}`,
+  words: '',
+  by: 'person',
+  status,
+  isPinned,
+  fromSession: 'other-session',
+  sourceId: '',
+  at: AT,
+  decidedAt: AT,
+})
+
+test('a confirmed decision moves to the project log; one Claude recorded and nobody confirmed cannot', async ($, on) => {
+  const box = engine(on, TASK_LIST, JSON.stringify(board({ name: 'lead', decisions: [sessionDecision('d1', 'question', true), sessionDecision('d2', 'claude', false)] })))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-decisions' })
+  expect((await ui.find({ type: 'Text', text: /Project · repo/ }))?.text).toContain('Project · repo')
+  await ui.press({ key: 'decision-d2' })
+  expect(await ui.find({ key: 'decision-to-project' })).toBeUndefined()
+  await ui.press({ key: 'decision-back' })
+  await ui.press({ key: 'decision-d1' })
+  await ui.press({ key: 'decision-to-project' })
+  expect(box.store.get(PROJECT_KEY)).toMatchObject({ format: 1, repo: 'repo', decisions: [{ id: 'p1', question: 'Question d1?', answer: 'Answer d1', isPinned: false, fromSession: 'lead', sourceId: 'q-d1#0' }] })
+  expect((box.storedBoard()?.decisions as Record<string, unknown>[])[0]).toMatchObject({ id: 'd1', movedTo: 'p1' })
+  expect(box.rows().at(-1)).toContain('the person moved decision d1 to the project log of repo as p1 (not pinned)')
+  await ui.unmount()
+})
+
+test('a pin reaches Claude; so does a pin or an unpin made in another session, at the next turn', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  box.putStore(PROJECT_KEY, { format: 1, repo: 'repo', decisions: [projectDecision('p1', false), projectDecision('p2', false)] })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'hi', turnId: 't1' })
+  expect(box.rows()).toEqual([])
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-decisions' })
+  await ui.press({ key: 'project-p1' })
+  await ui.press({ key: 'project-pin' })
+  expect(box.rows().at(-1)).toContain("The person's pinned project decisions for repo changed")
+  expect(box.rows().at(-1)).toContain('- pinned p1 (2026-12-01): Project p1? → Yes p1')
+  // Another session pins p2 and withdraws p1.
+  box.putStore(PROJECT_KEY, { format: 1, repo: 'repo', decisions: [projectDecision('p1', true, 'withdrawn'), projectDecision('p2', true)] })
+  await $.turn.start({ text: 'next', turnId: 't2' })
+  // The first turn since the pins: the definition states them, and names the one gone.
+  expect(box.rows().at(-1)).toContain('- p2 (2026-12-01): Project p2? → Yes p2')
+  expect(box.rows().at(-1)).toContain('- no longer pinned or withdrawn: p1')
+  // Then another session unpins p2: a pin note says so.
+  box.putStore(PROJECT_KEY, { format: 1, repo: 'repo', decisions: [projectDecision('p1', true, 'withdrawn'), projectDecision('p2', false)] })
+  await $.turn.start({ text: 'later', turnId: 't2b' })
+  expect(box.rows().at(-1)).toContain("The person's pinned project decisions for repo changed")
+  expect(box.rows().at(-1)).toContain('- no longer pinned or withdrawn: p2')
+  // Nothing changed since: no note.
+  const notes = box.rows().length
+  await $.turn.start({ text: 'again', turnId: 't3' })
+  expect(box.rows()).toHaveLength(notes)
+  await ui.unmount()
+})
+
+test('pinned project decisions are stated in the definition and come back after a compaction', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  box.putStore(PROJECT_KEY, { format: 1, repo: 'repo', decisions: [projectDecision('p1', true)] })
+  box.convo.push(peerRow('r0', 'docs', 'An old note'))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: false })
+  await $.turn.start({ text: 'hi', turnId: 't1' })
+  expect(box.rows()[0]).toContain("The person's pinned project decisions for repo (shared by every session of the project; follow them, and ask before going against one):")
+  expect(box.rows()[0]).toContain('- p1 (2026-12-01): Project p1? → Yes p1')
+  box.dropped.add(String(box.definitionRows()[0]?.uuid))
+  box.dropped.add('r0')
+  await $.turn.start({ text: 'after compact', turnId: 't2' })
+  expect(box.definitionRows()).toHaveLength(2)
+  expect(box.rows().at(-1)).toContain('- p1 (2026-12-01): Project p1? → Yes p1')
+})
+
+test('another session writing between the read and the write: the change is made again on the new log, nothing lost', async ($, on) => {
+  const box = engine(on, TASK_LIST, JSON.stringify(board({ name: 'lead', decisions: [sessionDecision('d1', 'question', true)] })))
+  box.putStore(PROJECT_KEY, { format: 1, repo: 'repo', decisions: [projectDecision('p1', false)] })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-decisions' })
+  await ui.press({ key: 'decision-d1' })
+  box.storeHooks.beforeSet = () => box.putStore(PROJECT_KEY, { format: 1, repo: 'repo', decisions: [projectDecision('p1', false), projectDecision('p2', false)] })
+  await ui.press({ key: 'decision-to-project' })
+  expect((box.store.get(PROJECT_KEY) as { decisions: { id: string }[] }).decisions.map(d => d.id)).toEqual(['p1', 'p2', 'p3'])
+  expect((box.storedBoard()?.decisions as Record<string, unknown>[])[0]).toMatchObject({ movedTo: 'p3' })
+  await ui.unmount()
+})
+
+test('a project log a later board wrote is left as it is; a failed read sends nothing', async ($, on) => {
+  const box = engine(on, TASK_LIST, JSON.stringify(board({ decisions: [sessionDecision('d1', 'question', true)] })))
+  const newer = { format: 2, repo: 'repo', decisions: [{ ...projectDecision('p1', true), extra: 'kept' }] }
+  box.putStore(PROJECT_KEY, newer)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-decisions' })
+  expect((await ui.find({ type: 'Text', text: /written by a newer board/ }))?.text).toContain('/reload-plugins')
+  await ui.press({ key: 'decision-d1' })
+  expect(await ui.find({ key: 'decision-to-project' })).toBeUndefined()
+  expect(box.store.get(PROJECT_KEY)).toEqual(newer)
+  await ui.unmount()
+})
+
+test('a session told of a pin is told nothing when the store cannot be read: no "withdrawn" note', async ($, on) => {
+  const told = engine(on, TASK_LIST)
+  told.putStore(PROJECT_KEY, { format: 1, repo: 'repo', decisions: [projectDecision('p1', true)] })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: false })
+  await $.turn.start({ text: 'hi', turnId: 't1' })
+  const sent = told.rows().length
+  expect(told.rows().join('\n')).toContain('p1 (2026-12-01): Project p1? → Yes p1')
+  told.storeHooks.failGet = true
+  await $.turn.start({ text: 'next', turnId: 't2' })
+  expect(told.rows()).toHaveLength(sent)
+})
+
+test('search_decisions finds project decisions too, marked with the project and whether pinned', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  box.putStore(PROJECT_KEY, { format: 1, repo: 'repo', decisions: [projectDecision('p1', true)] })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const search = $.tool.run as unknown as (input: Record<string, unknown>) => Promise<unknown>
+  expect(await search({ tool: 'mcp__project-board__search_decisions', tool_use_id: 's1', query: 'project p1' })).toMatchObject({
+    result: '1 decision holds "project p1":\n- p1 [project repo, pinned; decided; written by the person; 2026-12-01] Project p1? → Yes p1',
+  })
 })

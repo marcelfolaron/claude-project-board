@@ -4,7 +4,7 @@
 // and callbacks only; the hooks in register.tsx do the work.
 import type { ElementTable } from 'claude-code'
 
-import type { Decision } from '../types'
+import type { Decision, ProjectDecision } from '../types'
 import { isStanding, pageOf, toConfirm } from './decisions'
 import { when } from './pane-messages'
 import type { PaneActions, PaneModel } from './pane'
@@ -106,6 +106,88 @@ export function decisionsView(E: ElementTable, m: PaneModel, act: PaneActions) {
           {m.view.showHandled ? withdrawn.map(d => decisionRow(E, act, d, '✕')) : null}
         </Box>
       )}
+      {projectSection(E, m, act)}
+    </Box>
+  )
+}
+
+function projectRow(E: ElementTable, act: PaneActions, d: ProjectDecision) {
+  const { Button, Text } = E
+  const what = d.question !== '' ? `${d.question} → ${d.answer}` : d.answer
+  const mark = d.status === 'withdrawn' ? '✕' : d.isPinned ? '◉' : '✓'
+  return (
+    <Button key={`project-${d.id}`} plain onPress={() => act.openProjectDecision(d.id)}>
+      <Text color={d.isPinned && d.status === 'decided' ? 'claude' : undefined} dimColor={!d.isPinned}>
+        {mark}
+      </Text>
+      <Text dimColor>{` ${d.id} `}</Text>
+      <Text wrap="truncate-end" dimColor={d.status === 'withdrawn'} strikethrough={d.status === 'withdrawn'}>
+        {what}
+      </Text>
+    </Button>
+  )
+}
+
+// The project log: shared by every session of the repository. Pinned
+// decisions first (they go to Claude everywhere), then the rest a page at a time.
+function projectSection(E: ElementTable, m: PaneModel, act: PaneActions) {
+  const { Box, Text, Button, Input } = E
+  const log = m.projectLog
+  if (log === null) return null
+  const pinned = log.decisions.filter(d => d.isPinned && d.status === 'decided')
+  const rest = log.decisions.filter(d => !(d.isPinned && d.status === 'decided')).reverse()
+  const page = pageOf(rest, m.view.projectPage, m.rows - CHROME_ROWS - pinned.length)
+  return (
+    <Box flexDirection="column" marginTop={1}>
+      {heading(E, `Project · ${log.repo}`, log.decisions.length > 0 ? `${pinned.length} pinned of ${log.decisions.length}` : '')}
+      <Text dimColor>Shared by every session of this repository. Pinned decisions go to Claude in all of them.</Text>
+      {log.error !== '' ? <Text color="warning">{`⚠ ${log.error}`}</Text> : null}
+      {pinned.map(d => projectRow(E, act, d))}
+      {page.items.map(d => projectRow(E, act, d))}
+      {page.pages > 1 ? (
+        <Box flexDirection="row" columnGap={3}>
+          <Button key="project-newer" label="‹ Newer" plain dimColor={page.page === 0} onPress={() => act.projectPage(page.page - 1)} />
+          <Text dimColor>{`${page.page + 1} of ${page.pages}`}</Text>
+          <Button key="project-older" label="Older ›" plain dimColor={page.page === page.pages - 1} onPress={() => act.projectPage(page.page + 1)} />
+        </Box>
+      ) : null}
+      {log.error === '' ? (
+        <Input
+          key={`add-project-decision-${log.decisions.length}`}
+          label="Add"
+          placeholder="a decision for the whole project, Enter logs it"
+          submitLabel="log"
+          value={m.draft('add-project-decision', '')}
+          onInput={text => act.draft('add-project-decision', text)}
+          onSubmit={text => act.addProjectDecision(text)}
+        />
+      ) : null}
+    </Box>
+  )
+}
+
+export function projectDecisionDetail(E: ElementTable, m: PaneModel, act: PaneActions, d: ProjectDecision) {
+  const { Box, Text, Button } = E
+  const repo = m.projectLog?.repo ?? ''
+  return (
+    <Box flexDirection="column">
+      <Button key="project-back" label="← Decisions" plain dimColor onPress={() => act.closeProjectDecision()} />
+      <Box flexDirection="column" marginTop={1} marginBottom={1}>
+        <Text bold>{d.question !== '' ? d.question : d.answer}</Text>
+        <Text dimColor>{`${d.id} · project ${repo} · ${BY[d.by]} · from ${d.fromSession} · ${when(d.decidedAt)} UTC${d.isPinned ? ' · pinned' : ''}${d.status === 'withdrawn' ? ' · withdrawn' : ''}`}</Text>
+      </Box>
+      {d.question !== '' ? <Text>{`Answer: ${d.answer}`}</Text> : null}
+      {d.words !== '' && d.words !== d.answer ? <Text dimColor>{`Your words: ${d.words}`}</Text> : null}
+      <Box flexDirection="row" flexWrap="wrap" columnGap={3} marginTop={1}>
+        {d.status === 'decided' ? (
+          <Button key="project-pin" label={d.isPinned ? 'Unpin' : 'Pin'} plain onPress={() => act.pinProject(d.id, !d.isPinned)}>
+            <Text color={d.isPinned ? undefined : 'claude'}>{d.isPinned ? '○ Unpin' : '◉ Pin: Claude follows it in every session'}</Text>
+          </Button>
+        ) : null}
+        <Button key="project-withdraw" label={d.status === 'withdrawn' ? 'Restore' : 'Withdraw'} plain onPress={() => act.withdrawProject(d.id, d.status !== 'withdrawn')}>
+          <Text color={d.status === 'withdrawn' ? undefined : 'error'}>{d.status === 'withdrawn' ? '↺ Restore' : '✕ Withdraw'}</Text>
+        </Button>
+      </Box>
     </Box>
   )
 }
@@ -161,6 +243,11 @@ export function decisionDetail(E: ElementTable, m: PaneModel, act: PaneActions, 
           </Button>
         ) : null}
         {d.status === 'decided' ? <Button key="decision-reopen" label="↺ Decide again" plain onPress={() => act.reopenDecision(d.id)} /> : null}
+        {isStanding(d) && m.projectLog !== null && m.projectLog.error === '' ? (
+          <Button key="decision-to-project" label="→ Project log" plain onPress={() => act.moveToProject(d.id)}>
+            <Text color="claude">{`→ Project log (${m.projectLog.repo})`}</Text>
+          </Button>
+        ) : null}
         {d.status !== 'withdrawn' ? (
           <Button key="decision-withdraw" label="Withdraw" plain onPress={() => act.withdrawDecision(d.id)}>
             <Text color="error">✕ Withdraw</Text>

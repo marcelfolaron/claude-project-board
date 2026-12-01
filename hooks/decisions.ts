@@ -1,10 +1,10 @@
 // Pure rules of the decision log: what an AskUserQuestion answer in the rows
 // logs, what log_decision takes, and how the Decisions tab pages its list.
-import type { Decision, DecisionOption } from '../types'
+import type { Decision, DecisionOption, ProjectDecision } from '../types'
 import type { RowLike } from './messages'
 
 // A decision as found or given, before the log numbers it.
-export type NewDecision = Omit<Decision, 'id'>
+export type NewDecision = Omit<Decision, 'id' | 'movedTo'> & { movedTo?: string }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null
 const str = (value: unknown): string => (typeof value === 'string' ? value : '')
@@ -20,7 +20,7 @@ export function appendDecisions(log: readonly Decision[], found: readonly NewDec
   const next = [...log]
   for (const d of found) {
     if (d.sourceId !== '' && next.some(x => x.sourceId === d.sourceId)) continue
-    next.push({ ...d, id: newDecisionId(next) })
+    next.push({ movedTo: '', ...d, id: newDecisionId(next) })
   }
   return next
 }
@@ -106,7 +106,7 @@ export function decisionInput(input: Record<string, unknown>, at: string): NewDe
 
 // A decision that stands as the person's: answered by them, or recorded by
 // Claude and confirmed by them.
-export const isStanding = (d: Decision): boolean => d.status === 'decided' && (d.by !== 'claude' || d.isConfirmed)
+export const isStanding = (d: Decision): boolean => d.status === 'decided' && (d.by !== 'claude' || d.isConfirmed) && d.movedTo === ''
 
 export const toConfirm = (d: Decision): boolean => d.status === 'decided' && d.by === 'claude' && !d.isConfirmed
 
@@ -144,9 +144,11 @@ export const LOG_DECISION_SPEC = {
   },
 } as const
 
+type Searchable = Pick<Decision, 'question' | 'answer' | 'words' | 'recommendation' | 'options'>
+
 // The decisions whose question, answer, words or options hold every word of
 // the query (any case), in log order; withdrawn ones too, labelled.
-export function searchDecisions(log: readonly Decision[], query: string): Decision[] {
+export function searchDecisions<T extends Searchable>(log: readonly T[], query: string): T[] {
   const words = query
     .toLowerCase()
     .split(/\s+/)
@@ -172,6 +174,13 @@ export function decisionResultLine(d: Decision): string {
   const when = (d.decidedAt !== '' ? d.decidedAt : d.at).slice(0, 10)
   const what = d.status === 'open' ? `${d.question} (options: ${d.options.map(o => o.label).join('; ')})` : d.question !== '' ? `${d.question} → ${d.answer}` : d.answer
   return `- ${d.id} [${status}; ${BY_WORDS[d.by]}; ${when}] ${what}${d.words !== '' && d.words !== d.answer ? `. Their words: ${JSON.stringify(d.words)}` : ''}`
+}
+
+// One project decision as a search result: which project, pinned or not.
+export function projectResultLine(d: ProjectDecision, repo: string): string {
+  const status = d.status === 'withdrawn' ? 'withdrawn, no longer stands' : 'decided'
+  const what = d.question !== '' ? `${d.question} → ${d.answer}` : d.answer
+  return `- ${d.id} [project ${repo}${d.isPinned ? ', pinned' : ''}; ${status}; ${BY_WORDS[d.by]}; ${d.decidedAt.slice(0, 10)}] ${what}${d.words !== '' && d.words !== d.answer ? `. Their words: ${JSON.stringify(d.words)}` : ''}`
 }
 
 export const SEARCH_DECISIONS_SPEC = {

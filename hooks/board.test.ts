@@ -74,7 +74,7 @@ test('the definition states only what the board holds', async () => {
 })
 
 test("a decision Claude recorded is the person's only once they confirm it", async () => {
-  const d = { id: 'd1', sourceId: '', question: 'Scope?', options: [], recommendation: '', status: 'decided' as const, answer: 'per session', words: 'yes, per session', by: 'claude' as const, isConfirmed: false, at: '', decidedAt: '2026-12-01T00:00:00Z' }
+  const d = { id: 'd1', sourceId: '', question: 'Scope?', options: [], recommendation: '', status: 'decided' as const, answer: 'per session', words: 'yes, per session', by: 'claude' as const, isConfirmed: false, at: '', decidedAt: '2026-12-01T00:00:00Z', movedTo: '' }
   const unconfirmed = definitionText({ ...EMPTY_BOARD, decisions: [d] }, [])
   expect(unconfirmed).not.toContain("The person's decisions")
   expect(unconfirmed).toContain('decision d1, recorded by Claude, not yet confirmed by the person: Scope? → per session')
