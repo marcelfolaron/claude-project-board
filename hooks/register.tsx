@@ -646,17 +646,19 @@ async function readPrs($: EngineInterface, urls: readonly string[]): Promise<voi
 
 // A merge the board saw by reading a PR it tracks (merged on GitHub, or by a
 // command that named it by a variable): the note waits for the main loop's
-// next model call, at the latest the next turn.
+// next model call, at the latest the next turn. The merge may be old (the
+// first read after a reload finds every one since), so it lists only the
+// tasks that name a PR.
 async function appendMergeNote($: EngineInterface, prs: readonly { number: number; title: string }[]): Promise<void> {
-  const text = await mergeNoteNow($, prs)
+  const text = await mergeNoteNow($, prs, false)
   if (text === null) return
   const sent = (await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } })) as { deny?: string }
   if (sent.deny !== undefined) await showNotice($, `The board's merge note was refused: ${sent.deny}`)
 }
 
-async function mergeNoteNow($: EngineInterface, prs: readonly { number: number; title: string }[]): Promise<string | null> {
+async function mergeNoteNow($: EngineInterface, prs: readonly { number: number; title: string }[], orInProgress: boolean): Promise<string | null> {
   await refreshTasks($, true)
-  return mergeNote(prs, await read($, tasksAtom), (await read($, boardAtom)).order)
+  return mergeNote(prs, await read($, tasksAtom), (await read($, boardAtom)).order, orInProgress)
 }
 
 // The note after a main-loop command with `gh pr merge` (mergeTargets): the
@@ -677,7 +679,7 @@ async function mergeNoteAfter($: EngineInterface, merge: { targets: readonly str
       await changeBoard($, b => ({ ...b, prs: b.prs.map(pr => (merged.some(m => m.url === pr.url) ? { ...pr, state: 'MERGED' } : pr)) }))
     }
     if (merge.isUnresolved) run($, readPrs($, openPrUrls(await read($, boardAtom))), 'Reading the PRs')
-    return merged.length > 0 ? await mergeNoteNow($, merged) : null
+    return merged.length > 0 ? await mergeNoteNow($, merged, true) : null
   } catch (error) {
     await showNotice($, `Reading the merged PRs failed: ${errorText(error)}`).catch(() => undefined)
     return null

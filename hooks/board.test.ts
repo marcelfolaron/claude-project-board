@@ -92,16 +92,18 @@ test('mergeNote lists the open tasks that name a merged PR, else the ones in pro
     task('4', 'in_progress', 'Build', 'waits on https://github.com/o/r/pull/649'),
     task('5', 'in_progress', 'Other work'),
   ]
-  const note = mergeNote([{ number: 649, title: 'Six' }], tasks, [])
+  const note = mergeNote([{ number: 649, title: 'Six' }], tasks, [], true)
   expect(note).toContain('PR #649 ("Six") was merged. Open tasks that name it:\n- #4 [in progress] Build\n- #1 [pending] Land #649\n')
   expect(note).not.toContain('#2 ')
   expect(note).not.toContain('#3 ')
   expect(note).toContain('Never delete a task')
-  // None names it: the tasks in progress.
-  expect(mergeNote([{ number: 7, title: '' }, { number: 8, title: '' }], tasks, [])).toContain('PRs #7, #8 were merged. No open task names them; the tasks in progress are:\n- #4 [in progress] Build\n- #5 [in progress] Other work\n')
+  expect(mergeNote([{ number: 649, title: 'Six' }], tasks, [], false)).toBe(note)
+  // None names it: the tasks in progress, for a merge that just ran only.
+  expect(mergeNote([{ number: 7, title: '' }, { number: 8, title: '' }], tasks, [], false)).toBeNull()
+  expect(mergeNote([{ number: 7, title: '' }, { number: 8, title: '' }], tasks, [], true)).toContain('PRs #7, #8 were merged. No open task names them; the tasks in progress are:\n- #4 [in progress] Build\n- #5 [in progress] Other work\n')
   // Nothing in progress and none named, or nothing merged: no note.
-  expect(mergeNote([{ number: 7, title: '' }], [task('1', 'pending', 'Land #6')], [])).toBeNull()
-  expect(mergeNote([], tasks, [])).toBeNull()
+  expect(mergeNote([{ number: 7, title: '' }], [task('1', 'pending', 'Land #6')], [], true)).toBeNull()
+  expect(mergeNote([], tasks, [], true)).toBeNull()
 })
 
 test('the idle nudge and the first note carry the task rule', async () => {

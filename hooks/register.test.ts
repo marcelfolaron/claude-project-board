@@ -560,7 +560,7 @@ const prView = (state: string, verdict: string) => ({
 })
 
 test('a gh pr create in the rows puts its PR on the board; the PRs tab reads it, every 3 min while shown', async ($, on) => {
-  const box = engine(on, TASK_LIST)
+  const box = engine(on, [...TASK_LIST, { id: '5', subject: 'Land #12', status: 'pending' }])
   box.ghViews.set(PR_URL, prView('OPEN', '🔴 Changes needed'))
   box.convo.push({ role: 'assistant', uuid: 'r1', text: '', toolUses: [{ tool_use_id: 'b1', tool: 'Bash', input: { command: 'gh pr create --fill' }, text: `${PR_URL}\n` }] })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -581,9 +581,11 @@ test('a gh pr create in the rows puts its PR on the board; the PRs tab reads it,
   await box.clock.advance(180_000)
   expect(box.ghCalls.length).toBe(reads + 1)
   // Nothing the person did: no change note. The read saw it go from open to
-  // merged: the merge note, once, with the task in progress (none names #12).
+  // merged: the merge note, once, with the task that names #12 and not the
+  // one in progress (a read may find an old merge).
   expect(box.rows()).toHaveLength(1)
-  expect(box.rows()[0]).toContain('The project board: PR #12 ("Add the board") was merged. No open task names it; the tasks in progress are:\n- #2 [in progress] Build the pane')
+  expect(box.rows()[0]).toContain('The project board: PR #12 ("Add the board") was merged. Open tasks that name it:\n- #5 [pending] Land #12\n')
+  expect(box.rows()[0]).not.toContain('Build the pane')
   expect(box.rows()[0]).toContain('Never delete a task')
   await ui.unmount()
 })

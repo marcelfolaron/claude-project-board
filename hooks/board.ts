@@ -386,14 +386,14 @@ export const firstLine = (text: string): string => text.split('\n', 1)[0] ?? ''
 export const namesPr = (task: TaskRow, number: number): boolean =>
   new RegExp(`(?:#|/pull/)${number}(?!\\d)`).test(`${task.subject}\n${task.description}`)
 
-// What the board says after PRs were merged: the open tasks that name them, or
-// else the tasks in progress, and what to do with them. Null when no task is
-// open to name.
-export function mergeNote(prs: readonly { number: number; title: string }[], tasks: readonly TaskRow[], order: readonly string[]): string | null {
+// What the board says after PRs were merged: the open tasks that name them,
+// or else (`orInProgress`, for a merge that just ran) the tasks in progress,
+// and what to do with them. Null when no task is listed.
+export function mergeNote(prs: readonly { number: number; title: string }[], tasks: readonly TaskRow[], order: readonly string[], orInProgress: boolean): string | null {
   if (prs.length === 0) return null
   const open = displayOrder(tasks, order).filter(t => t.status !== 'completed')
   const named = open.filter(t => prs.some(pr => namesPr(t, pr.number)))
-  const listed = named.length > 0 ? named : open.filter(t => t.status === 'in_progress')
+  const listed = named.length > 0 || !orInProgress ? named : open.filter(t => t.status === 'in_progress')
   if (listed.length === 0) return null
   const which = prs.map(pr => `#${pr.number}${pr.title === '' ? '' : ` (${quote(pr.title)})`}`).join(', ')
   return [

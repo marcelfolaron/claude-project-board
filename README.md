@@ -153,7 +153,9 @@ the command. When `gh` says the PR was merged after the command started, the com
 back to Claude with a note: the open tasks that name the PR (`#12` or `/pull/12` in the title or
 description), or else the tasks in progress, and the rule above. A merge named by a shell variable
 (`gh pr merge "$n"`) makes the board read the open PRs it tracks instead, and a tracked PR that the
-PRs tab reads as merged (also one merged on GitHub) gets the same note at the next model request.
+PRs tab reads as merged (also one merged on GitHub) gets a note at the next model request. That
+note lists only the tasks that name a merged PR: such a read can find old merges (the first read
+after an update finds every tracked PR merged since the last one).
 No note comes for a PR merged before the command (a command that only quotes `gh pr merge`), a
 `--auto` merge that has not landed, a subagent's merge, or when no task is open to name.
 
@@ -224,8 +226,9 @@ Fixed values in the code (`hooks/register.tsx`, `hooks/messages.ts`); change the
   So the board checks for a removed definition at the start of each turn only. If a compaction happens
   in the middle of a long turn, Claude does not have the definition again until the next turn starts.
 - The engine's own short task list above the prompt does not change; the pane is a second view.
-- A merge that a script file runs (`bash merge.sh`), or one named by a variable for a PR the board
-  does not track, gets no merge note; the idle nudge still lists the open tasks. A merge on GitHub is
+- A merge that a script file runs (`bash merge.sh`), one named by a variable for a PR the board
+  does not track, and one run in the background (the command returns before it lands) get no merge
+  note; the idle nudge still lists the open tasks. A merge on GitHub is
   seen only for a tracked PR, while the PRs tab shows.
 - A bare PR number is read in the session's folder: a `cd` to another repository earlier in the same
   command is not followed (give `-R owner/repo`, or the URL).
