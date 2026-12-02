@@ -118,17 +118,26 @@ copy: a change there reaches a session at its next `/reload-plugins` or start, w
 ## Idle nudge
 
 The board knows a session is idle from its turns: a turn's start makes it busy, its end makes it
-idle. A session waits for no nudge until one of its turns has ended, and a turn that waits on you
-(a permission prompt, a question) is busy. (`session.state` would say more, but Claude Code 2.1.332
-refuses to load a module that hooks it.) Works on 2.1.332 and later.
+idle, and so does a new start of the session's process (a launch, a `--resume`, a quota-rotate
+switch), which waits at the prompt. `/reload-plugins` keeps what the board knew, so a reload in the
+middle of a turn stays busy. A turn that waits on you (a permission prompt, a question) is busy.
+(`session.state` would say more, but Claude Code 2.1.332 refuses to load a module that hooks it.)
+Works on 2.1.332 and later.
 
-When a session's last turn ended `idle_nudge_minutes` ago, no subagent is at work (starting,
+When a session has been idle for `idle_nudge_minutes`, no subagent is at work (starting,
 running, or held on its own background work; a teammate parked between turns does not count) and
 tasks are still open, the board sends it one prompt: the open tasks, and
 to go on with them, starting background agents for work that can run on its own. A task that waits
 on you is left; if every open task waits on you or on something outside the session, Claude says so
 and stops. The board nudges once for each set of open tasks: a session that stays blocked is not
 asked again until a task changes. The prompt is the board's, not your words.
+
+**After a restart.** A quota switch, or any restart, ends the subagents the process ran. At the new
+start the board compares the subagents it saw at work with the ones the new process lists at work.
+It tells Claude which are gone (their work may be unfinished: check it and start them again), marks
+them ended in the Subagents tab, and forgets which open tasks it already nudged for. After a
+rate-limit switch that note goes with the switch's "continue" prompt; after a switch with no prompt,
+the nudge comes `idle_nudge_minutes` after the restart.
 
 ## What Claude gets
 
@@ -142,6 +151,8 @@ Claude as "Note from the project-board plugin, not from the user".
 - **Change notes:** what you change in the pane goes as one note, 3 s after your last change: a new
   task, a description with its full text, a new background, a reply you sent, a PR you added, a
   decision you made, an edit of the plan (Claude is told to read the plan again).
+- **Lost subagents:** after the session's process starts again, the subagents that were at work and
+  are gone (see Idle nudge).
 - **When:** a note waits for the session's next model request. In an idle session it goes with your
   next message; it does not show as a message in the transcript. A decision you make, confirm,
   reopen, withdraw or write in the Decisions tab goes at once, and an idle session starts a turn to

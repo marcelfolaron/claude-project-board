@@ -16,6 +16,16 @@ export const isLive = (status: string): boolean => LIVE.has(status)
 const WORKING = new Set(['pending', 'running', 'waiting'])
 export const isWorking = (status: string): boolean => WORKING.has(status)
 
+// What Claude is told when the session's process started again (a quota switch
+// or a restart) and subagents it had at work ended with the process before.
+export function lostAgentsText(agents: readonly AgentEntry[]): string {
+  const one = agents.length === 1
+  return [
+    `This session's process started again (a quota switch or a restart), and that ended the subagents it ran. ${one ? 'This subagent was' : 'These subagents were'} at work and ${one ? 'is' : 'are'} gone, so ${one ? 'its' : 'their'} work may be unfinished. Do not wait for ${one ? 'its report' : 'their reports'}: check what each got done (its files, its PR, its task) and start it again where it is not done.`,
+    ...agents.map(a => `- ${a.description !== '' ? JSON.stringify(a.description) : a.id} (${[a.type, `agent ${a.id}`].filter(x => x !== '').join(', ')})`),
+  ].join('\n')
+}
+
 export const newAgent = (id: string, at: string): AgentEntry => ({
   id,
   parentId: '',

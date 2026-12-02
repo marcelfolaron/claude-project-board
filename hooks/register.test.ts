@@ -909,17 +909,50 @@ test('a main loop idle for the wait with open tasks and no subagent at work is t
   expect(box.submits).toHaveLength(2)
 })
 
-test('a session no turn has ended in waits for nothing; a turn that starts before the wait ends stops it', async ($, on) => {
+test('a new process of the session waits at the prompt: the wait runs from its start, no turn needed', async ($, on) => {
   const box = engine(on, TASK_LIST)
   await $.session.start(START)
-  await box.clock.advance(30 * MINUTE)
+  await box.clock.advance(10 * MINUTE - 1)
   expect(box.submits).toEqual([])
-  await $.turn.start({ text: 'hi', turnId: 't1' })
-  await $.turn.complete(endTurn('t1'))
+  await box.clock.advance(1)
+  expect(box.submits).toHaveLength(1)
+})
+
+test('a turn that starts before the wait ends stops it', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  await $.session.start(START)
   await box.clock.advance(5 * MINUTE)
-  await $.turn.start({ text: 'a long one', turnId: 't2' })
+  await $.turn.start({ text: 'a long one', turnId: 't1' })
   await box.clock.advance(30 * MINUTE)
   expect(box.submits).toEqual([])
+})
+
+test('after a restart, subagents the board saw at work that the new process does not list at work are told to Claude once and marked ended; the nudge memory starts over', async ($, on) => {
+  const agents = [
+    { id: 'a1', description: 'Review the pull', type: 'Explore', status: 'running' },
+    { id: 'a2', description: 'Write the docs', type: 'general-purpose', status: 'completed' },
+    { id: 'a3', description: 'Remote build', type: 'general-purpose', status: 'running' },
+  ]
+  // The process before nudged for these open tasks already.
+  const box = engine(on, TASK_LIST, JSON.stringify(board({ version: 2, agents, nudgedFor: '1:pending,2:in_progress,4:pending' })))
+  box.agentList.push({ id: 'a3', description: 'Remote build', type: 'general-purpose', status: 'running' })
+  await $.session.start(START)
+  const told = () => box.rows().filter(text => text.includes('process started again'))
+  expect(told()).toHaveLength(1)
+  expect(told()[0]).toContain('- "Review the pull" (Explore, agent a1)')
+  expect(told()[0]).not.toContain('Write the docs')
+  expect(told()[0]).not.toContain('Remote build')
+  expect((box.storedBoard()?.agents as { id: string; status: string }[]).find(a => a.id === 'a1')?.status).toBe('ended')
+
+  // A reload raises session.start again: nothing is told twice.
+  await $.session.start(START)
+  expect(told()).toHaveLength(1)
+
+  // The remote build at work holds the nudge; once it ended, the open tasks the
+  // process before was nudged for are nudged again.
+  box.agentList.splice(0, 1, { id: 'a3', description: 'Remote build', type: 'general-purpose', status: 'completed' })
+  await box.clock.advance(10 * MINUTE)
+  expect(box.submits).toHaveLength(1)
 })
 
 test('a reload in the middle of a turn keeps the main loop busy', async ($, on) => {
@@ -932,6 +965,16 @@ test('a reload in the middle of a turn keeps the main loop busy', async ($, on) 
   await $.session.start(START)
   await box.clock.advance(30 * MINUTE)
   expect(box.submits).toEqual([])
+  // A decision change while it runs asks for no turn.
+  const logDecision = $.tool.run as unknown as (input: Record<string, unknown>) => Promise<unknown>
+  await logDecision({ tool: 'mcp__project-board__log_decision', tool_use_id: 'w1', question: 'Question 1?', options: [{ label: 'A' }, { label: 'B' }] })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-decisions' })
+  await ui.press({ key: 'decision-d1' })
+  await ui.press({ key: 'decision-pick-0' })
+  expect(box.rows().at(-1)).toContain('the person decided d1')
+  expect(box.submits).toEqual([])
+  await ui.unmount()
 })
 
 test("a subagent's turn end leaves a running main turn busy; a subagent at work holds the nudge, a parked one does not", async ($, on) => {
@@ -995,14 +1038,8 @@ test('a decision change in the pane goes at once and starts one turn in an idle 
   await ask(1)
   await ask(2)
   await ask(3)
-  await ask(4)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await ui.press({ key: 'tab-decisions' })
-  // Before any turn ended nothing says the session is idle: the note goes, no turn is asked for.
-  await ui.press({ key: 'decision-d4' })
-  await ui.press({ key: 'decision-pick-1' })
-  expect(box.rows().at(-1)).toContain('the person decided d4')
-  expect(box.submits).toEqual([])
   await $.turn.start({ text: 'hi', turnId: 't1' })
   await $.turn.complete(endTurn('t1'))
   await ui.press({ key: 'decision-d1' })

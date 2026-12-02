@@ -213,7 +213,7 @@ export type PendingChange = { key: string; text: string }
 export type Peer = { name: string; ref: string; kind: string; status: string }
 
 // What the session's main loop is doing: 'busy' from a turn's start to its end,
-// 'idle' after it, 'unknown' until a turn of the session ended.
+// 'idle' after it and at its process's start, 'unknown' before that start was noted.
 export type TurnState = 'busy' | 'idle' | 'unknown'
 
 export type Tab = 'tasks' | 'project' | 'messages' | 'prs' | 'bugs' | 'decisions' | 'agents'

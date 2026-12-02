@@ -38,7 +38,7 @@ import {
   quote,
 } from './board'
 import type { Move } from './board'
-import { agentCall, agentsFromRows, fromLive, isLive, isWorking, mergeAgents } from './agents'
+import { agentCall, agentsFromRows, fromLive, isLive, isWorking, lostAgentsText, mergeAgents } from './agents'
 import type { LiveAgent } from './agents'
 import { LOG_DECISION_SPEC, SEARCH_DECISIONS_SPEC, appendDecisions, decisionInput, decisionResultLine, decisionsFromRows, isStanding, projectResultLine, searchDecisions } from './decisions'
 import { asVersionedRead, fromSessionDecision, newProjectId, parsePinsTold, parseProjectLog, pinChangeText, pinRows, projectEntry, repoName } from './project'
@@ -1123,10 +1123,9 @@ let isCommandRegistered = false
 const registeredTools = new Set<string>()
 let isBoardStarted = false
 // What the main loop is doing (turnStateAtom) comes from its turns: busy from a
-// main-loop turn's start to its end, idle after it, and 'unknown', which starts
-// nothing, until a turn of this session ended. `session.state` would say more,
-// but Claude Code 2.1.332 does not know that event and refuses to load a module
-// that hooks it.
+// main-loop turn's start to its end, idle after it and at the process's start
+// (the prompt waits); 'unknown' only before the process's start was noted. `session.state` would say more, but Claude Code 2.1.332 does not know
+// that event and refuses to load a module that hooks it.
 let idleTimer: Timer | undefined
 // The idle wait before a nudge (the `idle_nudge_minutes` option); 0 turns it off.
 let idleNudgeMinutes = 0
@@ -1147,6 +1146,40 @@ async function turnStarted($: EngineInterface): Promise<void> {
   // The turn a wake asked for has started: the next change may wake again.
   isWakePending = false
   await update($, turnStateAtom, () => 'busy')
+}
+
+// Set at a process start, until the board has looked at what the process
+// before left behind (startBoard).
+let isNewProcess = false
+
+// A session.start of a new process: its state holds no turn state yet (a
+// reload keeps the state, and the first pass here or a turn wrote it). The main
+// loop waits at the prompt, so it is idle; a prompt given at launch starts its
+// turn next.
+async function noteProcessStart($: EngineInterface): Promise<void> {
+  if ((await read($, turnStateAtom)) !== 'unknown') return
+  isNewProcess = true
+  await update($, turnStateAtom, () => 'idle')
+}
+
+// The process before ended (a quota switch or a restart) and took the subagents
+// it ran with it: the ones the board saw at work that this process does not
+// list at work are told to Claude and marked ended. The once-per-set nudge
+// memory starts over. A list that cannot be read is no proof they are gone.
+async function restarted($: EngineInterface): Promise<void> {
+  let listed: LiveAgent[] | null = null
+  try {
+    listed = (await $.agent.list()) as unknown as LiveAgent[]
+  } catch {
+    listed = null
+  }
+  const working = new Set((listed ?? []).filter(agent => isWorking(agent.status ?? '')).map(agent => agent.id))
+  const lost = listed === null ? [] : (await read($, boardAtom)).agents.filter(agent => isWorking(agent.status) && !working.has(agent.id))
+  const lostIds = new Set(lost.map(agent => agent.id))
+  await changeBoard($, b => ({ ...b, nudgedFor: '', agents: b.agents.map(agent => (lostIds.has(agent.id) ? { ...agent, status: 'ended' } : agent)) }))
+  if (lost.length === 0) return
+  const sent = (await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: lostAgentsText(lost) }] } })) as { deny?: string }
+  if (sent.deny !== undefined) await showNotice($, `Claude was not told which subagents the restart ended: ${sent.deny}`)
 }
 
 async function turnEnded($: EngineInterface): Promise<void> {
@@ -1203,6 +1236,14 @@ async function startBoard($: EngineInterface): Promise<boolean> {
     await showNotice($, `Loading the board failed: ${errorText(error)}`)
   }
   if ((await read($, pendingAtom)).length > 0) scheduleFlush($)
+  if (isNewProcess) {
+    isNewProcess = false
+    try {
+      await restarted($)
+    } catch (error) {
+      await showNotice($, `Checking the subagents after the restart failed: ${errorText(error)}`)
+    }
+  }
   $.clock.every(TASK_POLL_MS, () => {
     void pollTasks($)
   })
@@ -1290,6 +1331,7 @@ export const register: Register = (on, options) => {
   }).catch(() => ({ deny: 'The project board could not search the decisions.' }))
 
   on('session.start', async ($, e, next) => {
+    await noteProcessStart($)
     if ((await startBoard($)) && e.isInteractive) run($, openPane($, false), 'Opening the board')
     return next(e)
   }).catch(($, e, next) => next(e))
