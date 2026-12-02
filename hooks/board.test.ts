@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import type { TaskRow } from '../types'
-import { addChange, definitionText, dropSent, EMPTY_BOARD, moveGoal, moveTask, orderedTasks, parseBoard, placeInGroup } from './board'
+import { addChange, definitionText, dropSent, EMPTY_BOARD, mergeNote, moveGoal, moveTask, nudgeText, orderedTasks, parseBoard, placeInGroup, TASK_RULE, TOOLS_NOTE } from './board'
 import { folderSignature, parseTaskFile } from './tasks'
 
 const row = (id: string, status: TaskRow['status']): TaskRow => ({
@@ -81,4 +81,31 @@ test("a decision Claude recorded is the person's only once they confirm it", asy
   const confirmed = definitionText({ ...EMPTY_BOARD, decisions: [{ ...d, isConfirmed: true }] }, [])
   expect(confirmed).toContain("The person's decisions in this session")
   expect(confirmed).toContain('- d1 (2026-12-01): Scope? → per session. Their words: "yes, per session"')
+})
+
+test('mergeNote lists the open tasks that name a merged PR, else the ones in progress, else nothing', async () => {
+  const task = (id: string, status: TaskRow['status'], subject: string, description = ''): TaskRow => ({ ...row(id, status), subject, description })
+  const tasks = [
+    task('1', 'pending', 'Land #649'),
+    task('2', 'pending', 'Fix #6491 and https://github.com/o/r/pull/64'),
+    task('3', 'completed', 'Merged #649'),
+    task('4', 'in_progress', 'Build', 'waits on https://github.com/o/r/pull/649'),
+    task('5', 'in_progress', 'Other work'),
+  ]
+  const note = mergeNote([{ number: 649, title: 'Six' }], tasks, [])
+  expect(note).toContain('PR #649 ("Six") was merged. Open tasks that name it:\n- #4 [in progress] Build\n- #1 [pending] Land #649\n')
+  expect(note).not.toContain('#2 ')
+  expect(note).not.toContain('#3 ')
+  expect(note).toContain('Never delete a task')
+  // None names it: the tasks in progress.
+  expect(mergeNote([{ number: 7, title: '' }, { number: 8, title: '' }], tasks, [])).toContain('PRs #7, #8 were merged. No open task names them; the tasks in progress are:\n- #4 [in progress] Build\n- #5 [in progress] Other work\n')
+  // Nothing in progress and none named, or nothing merged: no note.
+  expect(mergeNote([{ number: 7, title: '' }], [task('1', 'pending', 'Land #6')], [])).toBeNull()
+  expect(mergeNote([], tasks, [])).toBeNull()
+})
+
+test('the idle nudge and the first note carry the task rule', async () => {
+  expect(nudgeText(10, [row('1', 'pending')], [])).toContain(TASK_RULE)
+  expect(TOOLS_NOTE.endsWith(TASK_RULE)).toBe(true)
+  expect(TASK_RULE).toContain('Never delete a task')
 })

@@ -66,7 +66,9 @@ copy: a change there reaches a session at its next `/reload-plugins` or start, w
   in progress come first, then pending tasks in your order; done tasks fold under a count. Select a
   task to edit its title, description and status, to move it (Top, Up, Down) or to delete it. Type in
   "Add" to make a task. The board changes tasks only through the engine's `TaskCreate` and
-  `TaskUpdate`, so the engine's own list stays correct.
+  `TaskUpdate`, so the engine's own list stays correct. Only you delete tasks, here: Claude's
+  `TaskUpdate` to `deleted` (main conversation or subagent) is refused before it runs, with the
+  instruction to mark the task completed when its work is done and to keep it open when work is left.
 - **Project.** Name, background and goals of the session, and its plan. When you save the name, the
   board also renames the session (`/rename`). The plan shows under the goals as markdown: the file
   Claude wrote in plan mode, found by itself, or a markdown file you link. "Edit" opens it in a
@@ -139,10 +141,27 @@ them ended in the Subagents tab, and forgets which open tasks it already nudged 
 rate-limit switch that note goes with the switch's "continue" prompt; after a switch with no prompt,
 the nudge comes `idle_nudge_minutes` after the restart.
 
+## Task list upkeep
+
+Claude is asked to keep the task list current: mark a task completed with `TaskUpdate` when its work
+is done, keep it open while work is left, and never delete one. The idle nudge and the board's first
+note to each session say so. Claude's deletes are refused (see Tasks).
+
+**After a merge.** When a command of the main conversation runs `gh pr merge` with a PR number, URL
+or `owner/repo#12` (`-R`/`--repo` included), the board reads each named PR with `gh pr view` after
+the command. When `gh` says the PR was merged after the command started, the command's result comes
+back to Claude with a note: the open tasks that name the PR (`#12` or `/pull/12` in the title or
+description), or else the tasks in progress, and the rule above. A merge named by a shell variable
+(`gh pr merge "$n"`) makes the board read the open PRs it tracks instead, and a tracked PR that the
+PRs tab reads as merged (also one merged on GitHub) gets the same note at the next model request.
+No note comes for a PR merged before the command (a command that only quotes `gh pr merge`), a
+`--auto` merge that has not landed, a subagent's merge, or when no task is open to name.
+
 ## What Claude gets
 
-The board reaches Claude only as notes it adds to the conversation (`$.session.append`), shown to
-Claude as "Note from the project-board plugin, not from the user".
+The board reaches Claude as notes it adds to the conversation (`$.session.append`), shown to
+Claude as "Note from the project-board plugin, not from the user"; the merge note comes with the
+command's result, and the delete refusal as the tool's error.
 
 - **The definition:** the name, background, goals, plan file and task order you set, your standing decisions,
   and, under a separate label, what the board tracked from the conversation (whom the session waits
@@ -197,6 +216,7 @@ Fixed values in the code (`hooks/register.tsx`, `hooks/messages.ts`); change the
 | Decision log | one per session; the log is the record; the decided list is paged to what fits the pane |
 | Project log | one per repository; only pinned decisions go to Claude, the rest through search |
 | Idle nudge | after 10 minutes idle with open tasks (option `idle_nudge_minutes`), once per set of open tasks |
+| Merge check | one `gh pr view` per PR a main-conversation `gh pr merge` names, after the command; a merge named by a variable reads the tracked open PRs in the background |
 
 ## Known limits
 
@@ -204,6 +224,11 @@ Fixed values in the code (`hooks/register.tsx`, `hooks/messages.ts`); change the
   So the board checks for a removed definition at the start of each turn only. If a compaction happens
   in the middle of a long turn, Claude does not have the definition again until the next turn starts.
 - The engine's own short task list above the prompt does not change; the pane is a second view.
+- A merge that a script file runs (`bash merge.sh`), or one named by a variable for a PR the board
+  does not track, gets no merge note; the idle nudge still lists the open tasks. A merge on GitHub is
+  seen only for a tracked PR, while the PRs tab shows.
+- A bare PR number is read in the session's folder: a `cd` to another repository earlier in the same
+  command is not followed (give `-R owner/repo`, or the URL).
 - ListAgents lists only the sessions of the account the session runs under.
 - What Claude saw when it happened (whom the session waits on, open findings, the decision log) goes
   to Claude with the definition only after the rows the board read are gone, as after a compaction.

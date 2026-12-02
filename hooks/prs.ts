@@ -110,3 +110,73 @@ export function applyPrView(entry: PrEntry, json: unknown, marker: string, check
 }
 
 export const isOpenPr = (pr: PrEntry): boolean => pr.state !== 'MERGED' && pr.state !== 'CLOSED'
+
+// The flags of `gh pr merge` that take a value: the word after them is that
+// value, never the PR.
+const VALUE_FLAGS = new Set(['--match-head-commit', '-R', '--repo', '-b', '--body', '-t', '--subject', '-F', '--body-file', '-A', '--author-email'])
+// A shell word: a quoted string whole, else up to the next blank.
+const WORD = /"(?:[^"\\]|\\.)*"|'[^']*'|[^\s;&|()]+|[;&|()]/g
+
+// The PRs a Bash command merges with `gh pr merge`, as `gh pr view` takes
+// them (a URL, or a bare number that `gh` resolves in the session's folder),
+// and whether some merge names its PR by a shell variable or not at all (then
+// nothing here says which PR it is). Null when the command has no
+// `gh pr merge`. It reads the words, not what ran: a quoted or heredoc copy of
+// the command counts too, so a caller checks what `gh` says afterwards.
+export function mergeTargets(command: string): { targets: string[]; isUnresolved: boolean } | null {
+  const words = command.match(WORD) ?? []
+  const targets: string[] = []
+  let isUnresolved = false
+  let isFound = false
+  for (let at = 0; at + 2 < words.length; at += 1) {
+    if (words[at] !== 'gh' || words[at + 1] !== 'pr' || words[at + 2] !== 'merge') continue
+    isFound = true
+    let target: string | null = null
+    let repo = ''
+    for (let next = at + 3; next < words.length; next += 1) {
+      const word = words[next] ?? ''
+      if (/^[;&|()]$/.test(word)) break
+      const flag = /^(-[^=]+)=(.*)$/.exec(word)
+      if (flag) {
+        if (flag[1] === '-R' || flag[1] === '--repo') repo = flag[2] ?? ''
+        continue
+      }
+      if (VALUE_FLAGS.has(word)) {
+        if (word === '-R' || word === '--repo') repo = words[next + 1] ?? ''
+        next += 1
+        continue
+      }
+      if (word.startsWith('-')) continue
+      if (target === null) target = word.replace(/^["']|["']$/g, '')
+    }
+    const literal = target === null ? null : literalPr(target, repo.replace(/^["']|["']$/g, ''))
+    if (literal === null) isUnresolved = true
+    else if (!targets.includes(literal)) targets.push(literal)
+  }
+  return isFound ? { targets, isUnresolved } : null
+}
+
+// A PR named in the words of a command: a URL, `owner/repo#12`, or a number
+// (with the `--repo` given, as a URL). Null for anything else, such as `$n`.
+function literalPr(target: string, repo: string): string | null {
+  const url = prUrlsIn(target)[0]
+  if (url && url.url === target) return url.url
+  const qualified = /^([\w.-]+\/[\w.-]+)#(\d+)$/.exec(target)
+  if (qualified) return `https://github.com/${qualified[1]}/pull/${qualified[2]}`
+  const number = /^#?(\d+)$/.exec(target)?.[1]
+  if (number === undefined) return null
+  return /^[\w.-]+\/[\w.-]+$/.test(repo) ? `https://github.com/${repo}/pull/${number}` : number
+}
+
+// What `gh pr view` is asked for to tell whether a merge just landed.
+export const MERGE_VIEW_FIELDS = 'number,title,state,mergedAt,url'
+
+// The PR as read after a command, when it was merged since `startedAt` (ms):
+// `mergedAt` is whole seconds, so the start counts from its whole second.
+export function mergedSince(json: unknown, startedAt: number): { url: string; number: number; title: string } | null {
+  const view = (typeof json === 'object' && json !== null ? json : {}) as Record<string, unknown>
+  if (view.state !== 'MERGED' || typeof view.mergedAt !== 'string' || typeof view.url !== 'string' || typeof view.number !== 'number') return null
+  const mergedAt = Date.parse(view.mergedAt)
+  if (Number.isNaN(mergedAt) || mergedAt < Math.floor(startedAt / 1000) * 1000) return null
+  return { url: view.url, number: view.number, title: typeof view.title === 'string' ? view.title : '' }
+}

@@ -580,9 +580,92 @@ test('a gh pr create in the rows puts its PR on the board; the PRs tab reads it,
   expect(await ui.find({ key: 'pr-o/r-12' })).toBeUndefined()
   await box.clock.advance(180_000)
   expect(box.ghCalls.length).toBe(reads + 1)
-  // Nothing the person did: no note.
-  expect(box.rows()).toEqual([])
+  // Nothing the person did: no change note. The read saw it go from open to
+  // merged: the merge note, once, with the task in progress (none names #12).
+  expect(box.rows()).toHaveLength(1)
+  expect(box.rows()[0]).toContain('The project board: PR #12 ("Add the board") was merged. No open task names it; the tasks in progress are:\n- #2 [in progress] Build the pane')
+  expect(box.rows()[0]).toContain('Never delete a task')
   await ui.unmount()
+})
+
+const MERGE_FIELDS = 'number,title,state,mergedAt,url'
+const trackedPr = { url: PR_URL, repo: 'o/r', number: 12, title: 'Add the board', state: 'OPEN', isDraft: false, reviewDecision: '', checks: { pass: 0, fail: 0, pending: 0 }, verdict: '', checkedAt: '', error: '', agentId: '' }
+const mergedView = (at: number) => ({ ...prView('MERGED', ''), mergedAt: new Date(at).toISOString().replace(/\.\d+Z$/, 'Z') })
+const contextOf = (ran: unknown) => ((ran as { context?: readonly string[] }).context ?? []).join('\n')
+
+test('a main-loop gh pr merge brings the open tasks that name the PR with its result; the tracked PR turns merged', async ($, on) => {
+  const tasks: Task[] = [
+    ...TASK_LIST,
+    { id: '5', subject: 'Land #12 (the board PR)', status: 'in_progress' },
+    { id: '6', subject: 'Follow up on #120', status: 'pending' },
+    { id: '7', subject: 'Review #12 again', status: 'completed' },
+    { id: '8', subject: 'Watch the deploy', description: `after ${PR_URL} lands`, status: 'pending' },
+  ]
+  const box = engine(on, tasks, JSON.stringify(board({ prs: [trackedPr] })))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  // gh stamps whole seconds: a merge in the command's first second counts.
+  box.ghViews.set('12', mergedView(box.clock.now()))
+
+  const ran = await $.tool.call({ tool: 'Bash', command: 'gh pr merge 12 --merge --subject "Merge pull request #12" --match-head-commit abc 2>&1 | tail -3' } as never)
+  expect(box.ghCalls).toContainEqual(['gh', 'pr', 'view', '12', '--json', MERGE_FIELDS])
+  const note = contextOf(ran)
+  expect(note).toContain('The project board: PR #12 ("Add the board") was merged. Open tasks that name it:\n- #5 [in progress] Land #12 (the board PR)\n- #8 [pending] Watch the deploy\n')
+  expect(note).not.toContain('#6 ')
+  expect(note).not.toContain('#7 ')
+  expect(note).toContain('Mark each one whose work is done completed now')
+  expect(note).toContain('Never delete a task')
+  // With the result, not as a row of its own.
+  expect(box.rows()).toEqual([])
+  expect((box.storedBoard()?.prs as { state: string }[])[0]?.state).toBe('MERGED')
+})
+
+test('no merge note for a PR merged before the command, one not merged, a subagent, or any other command', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const now = box.clock.now()
+  // A heredoc that only names the merge: gh says it was merged a minute ago.
+  box.ghViews.set('12', mergedView(now - 60_000))
+  const heredoc = await $.tool.call({ tool: 'Bash', command: "cat >> notes.md <<'EOF'\nMerged with gh pr merge 12 --merge\nEOF" } as never)
+  expect(box.ghCalls).toContainEqual(['gh', 'pr', 'view', '12', '--json', MERGE_FIELDS])
+  expect(contextOf(heredoc)).toBe('')
+  // --auto: still open after the command.
+  box.ghViews.set('13', { ...prView('OPEN', ''), number: 13, mergedAt: null })
+  expect(contextOf(await $.tool.call({ tool: 'Bash', command: 'gh pr merge 13 --auto --squash' } as never))).toBe('')
+  // A subagent's merge and any other command: no gh call.
+  const calls = box.ghCalls.length
+  box.ghViews.set('14', { ...mergedView(now), number: 14 })
+  expect(contextOf(await $.tool.call({ tool: 'Bash', command: 'gh pr merge 14 --merge', agentId: 'a1' } as never))).toBe('')
+  expect(contextOf(await $.tool.call({ tool: 'Bash', command: 'echo hi' } as never))).toBe('')
+  expect(box.ghCalls.length).toBe(calls)
+  await box.clock.settle()
+  expect(box.rows()).toEqual([])
+})
+
+test('a merge named by a variable reads the tracked open PRs; the one merged gets its note as a row', async ($, on) => {
+  const box = engine(on, [...TASK_LIST, { id: '5', subject: 'Land #12', status: 'pending' }], JSON.stringify(board({ prs: [trackedPr] })))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  box.ghViews.set(PR_URL, prView('MERGED', ''))
+  const ran = await $.tool.call({ tool: 'Bash', command: 'for n in 12; do gh pr merge "$n" --merge; done' } as never)
+  expect(contextOf(ran)).toBe('')
+  await box.clock.settle()
+  expect(box.ghCalls).toContainEqual(['gh', 'pr', 'view', PR_URL, '--json', 'number,title,state,isDraft,reviewDecision,statusCheckRollup,reviews,url'])
+  expect(box.rows()).toHaveLength(1)
+  expect(box.rows()[0]).toContain('PR #12 ("Add the board") was merged. Open tasks that name it:\n- #5 [pending] Land #12\n')
+})
+
+test("Claude's task deletes are refused before they run, in the main loop and in a subagent; other updates pass", async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  for (const agent of [{}, { agentId: 'a1' }]) {
+    const ran = (await $.tool.call({ tool: 'TaskUpdate', taskId: '3', status: 'deleted', ...agent } as never)) as { deny?: string }
+    expect(ran.deny).toContain('only the person deletes them, in the board pane')
+    expect(ran.deny).toContain('If work is left, keep it open')
+  }
+  expect(box.taskCalls.filter(c => c.status === 'deleted')).toEqual([])
+  expect(box.files.has(`${TASKS}/3.json`)).toBe(true)
+  await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'completed' } as never)
+  expect(box.taskCalls).toContainEqual({ tool: 'TaskUpdate', taskId: '1', status: 'completed' })
+  await box.clock.settle()
 })
 
 test('the person adds a PR by number and stops tracking it; Claude is told both', async ($, on) => {

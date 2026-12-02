@@ -18,7 +18,9 @@ import type { AgentDetail, AgentEntry, BoardFile, Decision, Finding, MessageEntr
 import {
   EMPTY_BOARD,
   INITIAL_VIEW,
+  DELETE_REFUSAL,
   firstLine,
+  mergeNote,
   addChange,
   definitionText,
   deltaText,
@@ -49,7 +51,7 @@ import type { RowLike } from './messages'
 import { boardPane } from './pane'
 import type { PaneActions } from './pane'
 import { expandHome, lineChanges, planFromRows } from './plan'
-import { DEFAULT_CODEX_MARKER, PR_VIEW_FIELDS, applyPrView, isOpenPr, newPr, prTarget, prsFromRows } from './prs'
+import { DEFAULT_CODEX_MARKER, MERGE_VIEW_FIELDS, PR_VIEW_FIELDS, applyPrView, isOpenPr, mergeTargets, mergedSince, newPr, prTarget, prsFromRows } from './prs'
 import { STATUS_LABEL, folderSignature, isTaskFileName, parseTaskFile, sameRows } from './tasks'
 
 const PANE = 'project-board'
@@ -596,9 +598,9 @@ async function deleteGoal($: EngineInterface, id: string): Promise<void> {
 
 // One PR as `gh pr view` gives it (run in the session's folder, so a bare
 // number names a PR of the repository there), or why it could not be read.
-async function viewPr($: EngineInterface, target: string): Promise<{ json: unknown } | { error: string }> {
+async function viewPr($: EngineInterface, target: string, fields = PR_VIEW_FIELDS): Promise<{ json: unknown } | { error: string }> {
   try {
-    const ran = await $.process.run(['gh', 'pr', 'view', target, '--json', PR_VIEW_FIELDS])
+    const ran = await $.process.run(['gh', 'pr', 'view', target, '--json', fields])
     if (ran.exitCode !== 0) return { error: firstLine(ran.stderr.trim()) || `gh exited with ${ran.exitCode}` }
     return { json: JSON.parse(ran.stdout) as unknown }
   } catch (error) {
@@ -606,24 +608,79 @@ async function viewPr($: EngineInterface, target: string): Promise<{ json: unkno
   }
 }
 
-async function readPr($: EngineInterface, url: string): Promise<void> {
+// Reads one PR into the board: the PR as read when this read saw it go from
+// open to merged, else null.
+async function readPr($: EngineInterface, url: string): Promise<PrEntry | null> {
   const viewed = await viewPr($, url)
   const checkedAt = new Date(await $.clock.now()).toISOString()
+  let merged: PrEntry | null = null
   await changeBoard($, b => ({
     ...b,
-    prs: b.prs.map(pr => (pr.url !== url ? pr : 'error' in viewed ? { ...pr, error: viewed.error, checkedAt } : applyPrView(pr, viewed.json, codexMarker, checkedAt))),
+    prs: b.prs.map(pr => {
+      if (pr.url !== url) return pr
+      if ('error' in viewed) return { ...pr, error: viewed.error, checkedAt }
+      const read = applyPrView(pr, viewed.json, codexMarker, checkedAt)
+      merged = pr.state === 'OPEN' && read.state === 'MERGED' ? read : null
+      return read
+    }),
   }))
+  return merged
 }
 
 // Reads the PRs named, one after another; a pass asked for while one runs is
-// left out (the running one reads them).
+// left out (the running one reads them). PRs it saw merged get the merge note.
 async function readPrs($: EngineInterface, urls: readonly string[]): Promise<void> {
   if (isReadingPrs) return
   isReadingPrs = true
+  const merged: PrEntry[] = []
   try {
-    for (const url of urls) await readPr($, url)
+    for (const url of urls) {
+      const pr = await readPr($, url)
+      if (pr !== null) merged.push(pr)
+    }
   } finally {
     isReadingPrs = false
+  }
+  if (merged.length > 0) await appendMergeNote($, merged)
+}
+
+// A merge the board saw by reading a PR it tracks (merged on GitHub, or by a
+// command that named it by a variable): the note waits for the main loop's
+// next model call, at the latest the next turn.
+async function appendMergeNote($: EngineInterface, prs: readonly { number: number; title: string }[]): Promise<void> {
+  const text = await mergeNoteNow($, prs)
+  if (text === null) return
+  const sent = (await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } })) as { deny?: string }
+  if (sent.deny !== undefined) await showNotice($, `The board's merge note was refused: ${sent.deny}`)
+}
+
+async function mergeNoteNow($: EngineInterface, prs: readonly { number: number; title: string }[]): Promise<string | null> {
+  await refreshTasks($, true)
+  return mergeNote(prs, await read($, tasksAtom), (await read($, boardAtom)).order)
+}
+
+// The note after a main-loop command with `gh pr merge` (mergeTargets): the
+// PRs it named that `gh` says were merged since the command started. Tracked
+// ones turn merged on the board, so no later read notes them again. A merge
+// named by a variable is found by reading the board's open PRs, in the
+// background (readPrs notes it). Null when there is nothing to note; it never
+// throws, as the command has run.
+async function mergeNoteAfter($: EngineInterface, merge: { targets: readonly string[]; isUnresolved: boolean }, startedAt: number): Promise<string | null> {
+  try {
+    const merged: { url: string; number: number; title: string }[] = []
+    for (const target of merge.targets) {
+      const viewed = await viewPr($, target, MERGE_VIEW_FIELDS)
+      const pr = 'error' in viewed ? null : mergedSince(viewed.json, startedAt)
+      if (pr !== null && !merged.some(m => m.url === pr.url)) merged.push(pr)
+    }
+    if (merged.length > 0) {
+      await changeBoard($, b => ({ ...b, prs: b.prs.map(pr => (merged.some(m => m.url === pr.url) ? { ...pr, state: 'MERGED' } : pr)) }))
+    }
+    if (merge.isUnresolved) run($, readPrs($, openPrUrls(await read($, boardAtom))), 'Reading the PRs')
+    return merged.length > 0 ? await mergeNoteNow($, merged) : null
+  } catch (error) {
+    await showNotice($, `Reading the merged PRs failed: ${errorText(error)}`).catch(() => undefined)
+    return null
   }
 }
 
@@ -1110,6 +1167,10 @@ function run($: EngineInterface, work: Promise<unknown>, what: string): void {
   void work.catch((error: unknown) => showNotice($, `${what} failed: ${errorText(error)}`).catch(() => undefined))
 }
 
+// The model's TaskUpdate to `deleted`: raised by the engine, not by a plugin
+// (the pane's delete is this plugin's own call).
+const isClaudeDelete = (e: unknown, origin: string): boolean => origin === 'engine' && (e as { status?: unknown }).status === 'deleted'
+
 async function refreshAfterTaskTool($: EngineInterface): Promise<void> {
   try {
     await refreshTasks($, true)
@@ -1402,10 +1463,29 @@ export const register: Register = (on, options) => {
     return ran
   }).catch(($, e, next) => next(e))
 
+  // Only the person deletes tasks, in the pane (decision d13): the model's
+  // TaskUpdate to `deleted`, in the main loop or a subagent, is refused before
+  // it runs. The engine raises the model's calls; the pane's own delete is
+  // this plugin's `$.tool.call`, which `next.origin` names.
   on('tool.call', { tool: 'TaskUpdate' }, async ($, e, next) => {
+    if (isClaudeDelete(e, next.origin.plugin)) return { deny: DELETE_REFUSAL }
     const ran = await next(e)
     void refreshAfterTaskTool($)
     return ran
+  }).catch(($, e, next) => (!next.called && isClaudeDelete(e, next.origin.plugin) ? { deny: DELETE_REFUSAL } : next(e)))
+
+  // A main-loop command that merges PRs with `gh pr merge`: the open tasks
+  // that name them reach the model with the command's result. Any other
+  // command passes at once.
+  on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+    const command = (e as { command?: unknown }).command
+    const merge = e.agentId === undefined && typeof command === 'string' ? mergeTargets(command) : null
+    if (merge === null) return next(e)
+    const startedAt = await $.clock.now()
+    const ran = await next(e)
+    if (ran.deny !== undefined) return ran
+    const note = await mergeNoteAfter($, merge, startedAt)
+    return note === null ? ran : { ...ran, context: [...(ran.context ?? []), note] }
   }).catch(($, e, next) => next(e))
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {

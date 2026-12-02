@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { applyPrView, checksSummary, newPr, prsFromRows, prTarget, verdictOf } from './prs'
+import { applyPrView, checksSummary, mergeTargets, mergedSince, newPr, prsFromRows, prTarget, verdictOf } from './prs'
 import { byUrgency, findingInput, findingTask, newFindingId } from './findings'
 
 const URL = 'https://github.com/example-org/example-app/pull/6412'
@@ -60,4 +60,28 @@ test('findings: ids, input, the task a finding becomes, high first', async () =>
     description: 'grows\n\nWhere: a.ts:3\n\nFrom finding f2 (high) on the project board.',
   })
   expect(byUrgency([f('f1', 'low'), f('f2', 'high'), f('f3', 'medium')]).map(x => x.id)).toEqual(['f2', 'f3', 'f1'])
+})
+
+test('mergeTargets reads the PRs a command merges; a variable or no PR is unresolved; no gh pr merge is null', async () => {
+  expect(mergeTargets('gh pr merge 4661 --merge --subject "Merge pull request #4661 from x" 2>&1 | tail -3')).toEqual({ targets: ['4661'], isUnresolved: false })
+  expect(mergeTargets('gh pr merge 4906 --merge --match-head-commit 607541d86d$(git rev-parse x | cut -c11-)')).toEqual({ targets: ['4906'], isUnresolved: false })
+  expect(mergeTargets('gh pr merge -R CoChatAI/companion 37 --merge')).toEqual({ targets: ['https://github.com/CoChatAI/companion/pull/37'], isUnresolved: false })
+  expect(mergeTargets('gh pr merge --repo=o/r #5 --squash')).toEqual({ targets: ['https://github.com/o/r/pull/5'], isUnresolved: false })
+  expect(mergeTargets(`gh pr merge ${URL} --merge`)).toEqual({ targets: [URL], isUnresolved: false })
+  expect(mergeTargets('gh pr merge o/r#9')).toEqual({ targets: ['https://github.com/o/r/pull/9'], isUnresolved: false })
+  expect(mergeTargets('gh pr merge 1 --merge && gh pr merge 2 --merge; gh pr merge 1')).toEqual({ targets: ['1', '2'], isUnresolved: false })
+  expect(mergeTargets('for n in 1 2; do gh pr merge "$n" --merge; done')).toEqual({ targets: [], isUnresolved: true })
+  expect(mergeTargets('gh pr merge --squash')).toEqual({ targets: [], isUnresolved: true })
+  expect(mergeTargets('gh pr merge 3 && gh pr merge ${pr%%:*}')).toEqual({ targets: ['3'], isUnresolved: true })
+  expect(mergeTargets('gh pr view 5 --json state')).toBeNull()
+  expect(mergeTargets("echo 'gh pr merge 5'")).toBeNull()
+})
+
+test('mergedSince takes a PR merged from the start of the command on, counted in whole seconds', async () => {
+  const start = Date.parse('2026-12-02T15:00:05.800Z')
+  const view = (state: string, mergedAt: string | null) => ({ number: 7, title: 'T', url: URL, state, mergedAt })
+  expect(mergedSince(view('MERGED', '2026-12-02T15:00:05Z'), start)).toEqual({ url: URL, number: 7, title: 'T' })
+  expect(mergedSince(view('MERGED', '2026-12-02T15:00:04Z'), start)).toBeNull()
+  expect(mergedSince(view('OPEN', null), start)).toBeNull()
+  expect(mergedSince(null, start)).toBeNull()
 })
