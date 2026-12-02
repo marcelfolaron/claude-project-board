@@ -117,12 +117,14 @@ copy: a change there reaches a session at its next `/reload-plugins` or start, w
 
 ## Idle nudge
 
-Off in 0.4.4: it needs the `session.state` event, which Claude Code 2.1.332 does not have, and a
-module that hooks an event its Claude Code does not know does not load at all. It comes back as a
-separate module of the plugin that only Claude Code 2.1.333 and later load.
+The board knows a session is idle from its turns: a turn's start makes it busy, its end makes it
+idle. A session waits for no nudge until one of its turns has ended, and a turn that waits on you
+(a permission prompt, a question) is busy. (`session.state` would say more, but Claude Code 2.1.332
+refuses to load a module that hooks it.) Works on 2.1.332 and later.
 
-When a session has been idle (no turn and no background agent running, nothing waiting on you) for
-`idle_nudge_minutes` and tasks are still open, the board sends it one prompt: the open tasks, and
+When a session's last turn ended `idle_nudge_minutes` ago, no subagent is at work (starting,
+running, or held on its own background work; a teammate parked between turns does not count) and
+tasks are still open, the board sends it one prompt: the open tasks, and
 to go on with them, starting background agents for work that can run on its own. A task that waits
 on you is left; if every open task waits on you or on something outside the session, Claude says so
 and stops. The board nudges once for each set of open tasks: a session that stays blocked is not

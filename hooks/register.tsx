@@ -14,7 +14,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
-import type { AgentDetail, AgentEntry, BoardFile, Decision, Finding, MessageEntry, PendingChange, Peer, PlanText, PrEntry, ProjectDecision, ProjectLog, TaskRow, TaskStatus, View } from '../types'
+import type { AgentDetail, AgentEntry, BoardFile, Decision, Finding, MessageEntry, PendingChange, Peer, PlanText, PrEntry, ProjectDecision, ProjectLog, TaskRow, TaskStatus, TurnState, View } from '../types'
 import {
   EMPTY_BOARD,
   INITIAL_VIEW,
@@ -38,7 +38,7 @@ import {
   quote,
 } from './board'
 import type { Move } from './board'
-import { agentCall, agentsFromRows, fromLive, isLive, mergeAgents } from './agents'
+import { agentCall, agentsFromRows, fromLive, isLive, isWorking, mergeAgents } from './agents'
 import type { LiveAgent } from './agents'
 import { LOG_DECISION_SPEC, SEARCH_DECISIONS_SPEC, appendDecisions, decisionInput, decisionResultLine, decisionsFromRows, isStanding, projectResultLine, searchDecisions } from './decisions'
 import { asVersionedRead, fromSessionDecision, newProjectId, parsePinsTold, parseProjectLog, pinChangeText, pinRows, projectEntry, repoName } from './project'
@@ -79,6 +79,7 @@ const agentRowsAtom = atom({ plugin: 'project-board', key: 'agentRows' } as cons
 const agentDetailAtom = atom({ plugin: 'project-board', key: 'agentDetail' } as const, null as AgentDetail | null, { shape: 'agent-detail-1' })
 const projectLogAtom = atom({ plugin: 'project-board', key: 'projectLog' } as const, null as ProjectLog | null, { shape: 'project-log-1' })
 const paneWantedAtom = atom({ plugin: 'project-board', key: 'paneWanted' } as const, false, { shape: 'pane-wanted-1' })
+const turnStateAtom = atom({ plugin: 'project-board', key: 'turnState' } as const, 'unknown' as TurnState, { shape: 'turn-state-1' })
 const rowsSeenAtom = atom({ plugin: 'project-board', key: 'rowsSeen' } as const, null as string | null, { shape: 'rows-seen-1' })
 const pendingAtom = atom({ plugin: 'project-board', key: 'pending' } as const, [] as PendingChange[], {
   shape: 'pending-1',
@@ -721,8 +722,8 @@ async function toggleFinding($: EngineInterface, id: string): Promise<void> {
   await queueChange($, { key: `finding:${id}:status`, text })
 }
 
-// Set once a wake is submitted, until the session is busy again: presses made
-// before that turn starts ride along with it.
+// Set once a wake is submitted, until the next main-loop turn starts: presses
+// made before that turn starts ride along with it.
 let isWakePending = false
 
 // A decision change in the pane reaches Claude at once: its note goes now, and
@@ -735,7 +736,7 @@ async function decisionChanged($: EngineInterface, id: string, change: PendingCh
 }
 
 async function wakeIfIdle($: EngineInterface, id: string): Promise<void> {
-  if (sessionStatus !== 'idle' || isWakePending) return
+  if ((await read($, turnStateAtom)) !== 'idle' || isWakePending) return
   isWakePending = true
   try {
     const submitted = await submitForPerson(
@@ -1121,29 +1122,45 @@ let isCommandRegistered = false
 // The tools registered in this load, by name: each one tried on its own.
 const registeredTools = new Set<string>()
 let isBoardStarted = false
-// What the session is doing, as `session.state` last said: a session starts
-// idle, and a load while it is busy or waiting raises that state again.
-// 'unknown' until a `session.state` hook says otherwise. Claude Code 2.1.332
-// has no such event, and a module that hooks one it does not know does not
-// load at all, so this module hooks none: the idle nudge and the decision
-// wake, which need it, stay off.
-let sessionStatus: 'busy' | 'waiting' | 'idle' | 'unknown' = 'unknown'
+// What the main loop is doing (turnStateAtom) comes from its turns: busy from a
+// main-loop turn's start to its end, idle after it, and 'unknown', which starts
+// nothing, until a turn of this session ended. `session.state` would say more,
+// but Claude Code 2.1.332 does not know that event and refuses to load a module
+// that hooks it.
 let idleTimer: Timer | undefined
 // The idle wait before a nudge (the `idle_nudge_minutes` option); 0 turns it off.
 let idleNudgeMinutes = 0
 
-// Starts the wait while the session is idle; any other state cancels it.
-function armIdleNudge($: EngineInterface): void {
+// Starts the wait while the main loop is idle; in any other state it stops.
+async function armIdleNudge($: EngineInterface): Promise<void> {
+  const state = await read($, turnStateAtom)
   idleTimer?.cancel()
   idleTimer = undefined
-  if (idleNudgeMinutes <= 0 || sessionStatus !== 'idle') return
+  if (idleNudgeMinutes <= 0 || state !== 'idle') return
   idleTimer = $.clock.after(idleNudgeMinutes * 60_000, () => run($, nudgeIfIdle($), 'Nudging the idle session'))
 }
 
-// A session idle with open tasks and no subagent running is told to go on,
+// A main-loop turn started: busy until it ends, and the wait stops.
+async function turnStarted($: EngineInterface): Promise<void> {
+  idleTimer?.cancel()
+  idleTimer = undefined
+  // The turn a wake asked for has started: the next change may wake again.
+  isWakePending = false
+  await update($, turnStateAtom, () => 'busy')
+}
+
+async function turnEnded($: EngineInterface): Promise<void> {
+  await update($, turnStateAtom, () => 'idle')
+  await armIdleNudge($)
+}
+
+// A main loop idle with open tasks and no subagent at work is told to go on,
 // once for each set of open tasks: one that stays blocked is not asked again.
+// A subagent at work holds the nudge for another wait.
 async function nudgeIfIdle($: EngineInterface): Promise<void> {
-  if (sessionStatus !== 'idle') return
+  if ((await read($, turnStateAtom)) !== 'idle') return
+  const agents = (await $.agent.list()) as unknown as LiveAgent[]
+  if (agents.some(agent => isWorking(agent.status ?? ''))) return armIdleNudge($)
   await refreshTasks($, true)
   const tasks = await read($, tasksAtom)
   const signature = openTasksSignature(tasks)
@@ -1192,7 +1209,8 @@ async function startBoard($: EngineInterface): Promise<boolean> {
   $.clock.every(PR_REFRESH_MS, () => {
     void readShownPrs($)
   })
-  armIdleNudge($)
+  // A reload while the main loop is idle waits again from the reload.
+  await armIdleNudge($)
   return true
 }
 
@@ -1220,9 +1238,6 @@ export const register: Register = (on, options) => {
   codexMarker = typeof marker === 'string' && marker.trim() !== '' ? marker : DEFAULT_CODEX_MARKER
   const minutes = (options as Record<string, unknown>).idle_nudge_minutes
   idleNudgeMinutes = typeof minutes === 'number' && Number.isFinite(minutes) ? minutes : 0
-
-  // Idle (no turn, no background agent), busy or waiting on the person: the
-  // idle nudge's wait runs only while idle.
 
   // Claude's note_finding: the finding goes on the board; Claude is told its id.
   on('tool.run', { tool: NOTE_FINDING_TOOL }, async ($, e) => {
@@ -1300,6 +1315,13 @@ export const register: Register = (on, options) => {
   })
 
   on('turn.start', async ($, e, next) => {
+    if (e.agentId === undefined) {
+      try {
+        await turnStarted($)
+      } catch (error) {
+        await showNotice($, `Noting the turn start failed: ${errorText(error)}`)
+      }
+    }
     if (e.agentId === undefined && (await startBoard($))) {
       try {
         await restorePane($)
@@ -1324,6 +1346,14 @@ export const register: Register = (on, options) => {
 
   // Claude's own task calls: the list shows them at once instead of at the
   // next poll. Observe only.
+  // A main-loop turn ended, answered, stopped or failed: the main loop is idle
+  // until the next turn starts. A subagent's turn end raises this too, with its
+  // agentId, and leaves the main loop as it is.
+  on('turn.complete', ($, e, next) => {
+    if (e.agentId === undefined) run($, turnEnded($), 'Noting the turn end')
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
   on('tool.call', { tool: 'TaskCreate' }, async ($, e, next) => {
     const ran = await next(e)
     void refreshAfterTaskTool($)

@@ -10,6 +10,12 @@ const str = (value: unknown): string => (typeof value === 'string' ? value : '')
 const LIVE = new Set(['pending', 'running', 'waiting', 'idle', 'paused'])
 export const isLive = (status: string): boolean => LIVE.has(status)
 
+// The statuses of an agent at work now: starting, in a turn, or held on its own
+// background work or a plan's approval. One parked between turns (`idle`, until
+// a message wakes it) or ended is not.
+const WORKING = new Set(['pending', 'running', 'waiting'])
+export const isWorking = (status: string): boolean => WORKING.has(status)
+
 export const newAgent = (id: string, at: string): AgentEntry => ({
   id,
   parentId: '',

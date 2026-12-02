@@ -212,6 +212,10 @@ export type PendingChange = { key: string; text: string }
 // A session or agent ListAgents listed.
 export type Peer = { name: string; ref: string; kind: string; status: string }
 
+// What the session's main loop is doing: 'busy' from a turn's start to its end,
+// 'idle' after it, 'unknown' until a turn of the session ended.
+export type TurnState = 'busy' | 'idle' | 'unknown'
+
 export type Tab = 'tasks' | 'project' | 'messages' | 'prs' | 'bugs' | 'decisions' | 'agents'
 
 export type View = {
@@ -276,6 +280,8 @@ declare module 'claude-code' {
       // is placed, cleared when they close it by hand. Survives a reload, which
       // closes every plugin's pane.
       paneWanted: Shaped<boolean>
+      // What the main loop is doing; kept here so a reload mid-turn keeps it.
+      turnState: Shaped<TurnState>
     }
   }
 }
