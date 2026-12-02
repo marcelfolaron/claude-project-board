@@ -560,7 +560,7 @@ const prView = (state: string, verdict: string) => ({
 })
 
 test('a gh pr create in the rows puts its PR on the board; the PRs tab reads it, every 3 min while shown', async ($, on) => {
-  const box = engine(on, [...TASK_LIST, { id: '5', subject: 'Land #12', status: 'pending' }])
+  const box = engine(on, TASK_LIST)
   box.ghViews.set(PR_URL, prView('OPEN', '🔴 Changes needed'))
   box.convo.push({ role: 'assistant', uuid: 'r1', text: '', toolUses: [{ tool_use_id: 'b1', tool: 'Bash', input: { command: 'gh pr create --fill' }, text: `${PR_URL}\n` }] })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -581,12 +581,9 @@ test('a gh pr create in the rows puts its PR on the board; the PRs tab reads it,
   await box.clock.advance(180_000)
   expect(box.ghCalls.length).toBe(reads + 1)
   // Nothing the person did: no change note. The read saw it go from open to
-  // merged: the merge note, once, with the task that names #12 and not the
-  // one in progress (a read may find an old merge).
-  expect(box.rows()).toHaveLength(1)
-  expect(box.rows()[0]).toContain('The project board: PR #12 ("Add the board") was merged. Open tasks that name it:\n- #5 [pending] Land #12\n')
-  expect(box.rows()[0]).not.toContain('Build the pane')
-  expect(box.rows()[0]).toContain('Never delete a task')
+  // merged, but no task names #12: no merge note either, not even the task in
+  // progress (a read may find an old merge).
+  expect(box.rows()).toEqual([])
   await ui.unmount()
 })
 
@@ -653,6 +650,15 @@ test('a merge named by a variable reads the tracked open PRs; the one merged get
   expect(box.ghCalls).toContainEqual(['gh', 'pr', 'view', PR_URL, '--json', 'number,title,state,isDraft,reviewDecision,statusCheckRollup,reviews,url'])
   expect(box.rows()).toHaveLength(1)
   expect(box.rows()[0]).toContain('PR #12 ("Add the board") was merged. Open tasks that name it:\n- #5 [pending] Land #12\n')
+})
+
+test('right after a merge command, with no task naming the PR, the note lists the tasks in progress', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  box.ghViews.set('12', mergedView(box.clock.now()))
+  const note = contextOf(await $.tool.call({ tool: 'Bash', command: 'gh pr merge 12 --squash' } as never))
+  expect(note).toContain('PR #12 ("Add the board") was merged. No open task names it; the tasks in progress are:\n- #2 [in progress] Build the pane\n')
+  expect(note).not.toContain('#1 [pending]')
 })
 
 test("Claude's task deletes are refused before they run, in the main loop and in a subagent; other updates pass", async ($, on) => {
