@@ -2,7 +2,7 @@ import { expect, test } from 'claude-code/testing'
 
 import type { TaskRow } from '../types'
 import { addChange, definitionText, dropSent, EMPTY_BOARD, mergeNote, moveGoal, moveTask, nudgeText, orderedTasks, parseBoard, placeInGroup, TASK_RULE, TOOLS_NOTE } from './board'
-import { folderSignature, parseTaskFile } from './tasks'
+import { folderSignature, isClaudeDelete, parseTaskFile } from './tasks'
 
 const row = (id: string, status: TaskRow['status']): TaskRow => ({
   id,
@@ -108,4 +108,11 @@ test('the idle nudge and the first note carry the task rule', async () => {
   expect(nudgeText(10, [row('1', 'pending')], [])).toContain(TASK_RULE)
   expect(TOOLS_NOTE.endsWith(TASK_RULE)).toBe(true)
   expect(TASK_RULE).toContain('Never delete a task')
+})
+
+test("only the engine's delete is Claude's: the pane's own delete and other updates pass", async () => {
+  expect(isClaudeDelete({ tool: 'TaskUpdate', taskId: '1', status: 'deleted' }, 'engine')).toBe(true)
+  expect(isClaudeDelete({ tool: 'TaskUpdate', taskId: '1', status: 'deleted' }, 'project-board')).toBe(false)
+  expect(isClaudeDelete({ tool: 'TaskUpdate', taskId: '1', status: 'completed' }, 'engine')).toBe(false)
+  expect(isClaudeDelete({ tool: 'TaskUpdate', taskId: '1', subject: 'x' }, 'engine')).toBe(false)
 })

@@ -52,7 +52,7 @@ import { boardPane } from './pane'
 import type { PaneActions } from './pane'
 import { expandHome, lineChanges, planFromRows } from './plan'
 import { DEFAULT_CODEX_MARKER, MERGE_VIEW_FIELDS, PR_VIEW_FIELDS, applyPrView, isOpenPr, mergeTargets, mergedSince, newPr, prTarget, prsFromRows } from './prs'
-import { STATUS_LABEL, folderSignature, isTaskFileName, parseTaskFile, sameRows } from './tasks'
+import { STATUS_LABEL, folderSignature, isClaudeDelete, isTaskFileName, parseTaskFile, sameRows } from './tasks'
 
 const PANE = 'project-board'
 const TITLE = 'Board'
@@ -1166,10 +1166,6 @@ async function askClaude($: EngineInterface, id: string): Promise<void> {
 function run($: EngineInterface, work: Promise<unknown>, what: string): void {
   void work.catch((error: unknown) => showNotice($, `${what} failed: ${errorText(error)}`).catch(() => undefined))
 }
-
-// The model's TaskUpdate to `deleted`: raised by the engine, not by a plugin
-// (the pane's delete is this plugin's own call).
-const isClaudeDelete = (e: unknown, origin: string): boolean => origin === 'engine' && (e as { status?: unknown }).status === 'deleted'
 
 async function refreshAfterTaskTool($: EngineInterface): Promise<void> {
   try {

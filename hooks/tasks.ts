@@ -54,3 +54,9 @@ export const STATUS_LABEL: Record<TaskStatus, string> = {
   pending: 'Pending',
   completed: 'Done',
 }
+
+// The model's TaskUpdate to `deleted` (decision d13: only the person deletes
+// tasks). `origin` is `next.origin.plugin`: "engine" for the model's call, in
+// the main loop or a subagent; a plugin's own `$.tool.call` (the pane's
+// delete) carries that plugin's name (Claude Code 2.1.332, measured).
+export const isClaudeDelete = (e: unknown, origin: string): boolean => origin === 'engine' && (e as { status?: unknown }).status === 'deleted'
