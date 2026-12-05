@@ -45,7 +45,7 @@ import type { LiveAgent } from './agents'
 import { LOG_DECISION_SPEC, SEARCH_DECISIONS_SPEC, appendDecisions, decisionInput, decisionResultLine, decisionsFromRows, isStanding, projectResultLine, searchDecisions } from './decisions'
 import { asVersionedRead, fromSessionDecision, newProjectId, parsePinsTold, parseProjectLog, pinChangeText, pinRows, projectEntry, repoName } from './project'
 import type { PinRow } from './project'
-import { NOTE_FINDING_SPEC, findingInput, findingTask, isSeverity, newFindingId } from './findings'
+import { CLOSE_FINDING_SPEC, NOTE_FINDING_SPEC, closeInput, closedByTasks, closedFinding, findingInput, findingTask, isClosed, isSeverity, newFindingId, reopenedFinding } from './findings'
 import { clip, messagesFromRows, peersFromListing, replyTarget } from './messages'
 import type { RowLike } from './messages'
 import { boardPane } from './pane'
@@ -67,12 +67,13 @@ const PR_REFRESH_MS = 180_000
 // The tool `$.tool.register` adds, as the model and the hooks name it (a
 // pattern: the generated tool types list it only once it is registered).
 const NOTE_FINDING_TOOL = /^mcp__project-board__note_finding$/
+const CLOSE_FINDING_TOOL = /^mcp__project-board__close_finding$/
 const LOG_DECISION_TOOL = /^mcp__project-board__log_decision$/
 const SEARCH_DECISIONS_TOOL = /^mcp__project-board__search_decisions$/
 
 // A shape tag changes with every change of the value's form, so a value stored
 // by an earlier load is declined, never read in the new form.
-const boardAtom = atom({ plugin: 'project-board', key: 'board' } as const, EMPTY_BOARD, { shape: 'board-8' })
+const boardAtom = atom({ plugin: 'project-board', key: 'board' } as const, EMPTY_BOARD, { shape: 'board-9' })
 const tasksAtom = atom({ plugin: 'project-board', key: 'tasks' } as const, [] as TaskRow[], { shape: 'tasks-1' })
 const viewAtom = atom({ plugin: 'project-board', key: 'view' } as const, INITIAL_VIEW, { shape: 'view-6' })
 const peersAtom = atom({ plugin: 'project-board', key: 'peers' } as const, [] as Peer[], { shape: 'peers-1' })
@@ -209,6 +210,34 @@ async function refreshTasks($: EngineInterface, force: boolean): Promise<void> {
   folderSeen = isWhole ? signature : ''
   rows.sort((a, b) => Number(a.id) - Number(b.id) || a.id.localeCompare(b.id))
   if (!sameRows(await read($, tasksAtom), rows)) await update($, tasksAtom, () => rows)
+  await closeFindingsOfDoneTasks($, rows)
+}
+
+// A finding made a task closes as fixed when its task is completed (decision
+// d20), whoever completed it: Claude, a subagent or the person. The board is
+// written only when one closes.
+async function closeFindingsOfDoneTasks($: EngineInterface, rows: readonly TaskRow[]): Promise<void> {
+  const held = (await read($, boardAtom)).findings
+  if (!held.some(f => f.status === 'tasked')) return
+  const at = new Date(await $.clock.now()).toISOString()
+  if (closedByTasks(held, rows, at).closed.length === 0) return
+  let closed: Finding[] = []
+  await changeBoard($, b => {
+    const done = closedByTasks(b.findings, rows, at)
+    closed = done.closed
+    return { ...b, findings: done.findings }
+  })
+  for (const f of closed) tellPerson($, `Bug ${f.id} closed as fixed: ${f.closeNote}.`)
+}
+
+// A short note to the person over the transcript. It is only a courtesy: the
+// Bugs tab holds the record, so a surface that cannot show it loses nothing.
+function tellPerson($: EngineInterface, text: string): void {
+  try {
+    $.ui.toast(text)
+  } catch {
+    // swallow-ok: the Bugs tab shows the same close
+  }
 }
 
 async function pollTasks($: EngineInterface): Promise<void> {
@@ -736,7 +765,7 @@ async function changeFinding($: EngineInterface, id: string, change: (f: Finding
 async function addFinding($: EngineInterface, title: string, by: Finding['by'], fields: Partial<Finding> = {}): Promise<Finding> {
   const at = new Date(await $.clock.now()).toISOString()
   const board = await changeBoard($, b => {
-    const f: Finding = { id: newFindingId(b.findings), title, detail: '', location: '', severity: 'medium', status: 'open', taskId: null, by, at, ...fields }
+    const f: Finding = { id: newFindingId(b.findings), title, detail: '', location: '', severity: 'medium', status: 'open', taskId: null, by, at, closedBy: '', closeNote: '', closedAt: '', ...fields }
     return { ...b, findings: [...b.findings, f] }
   })
   return board.findings.at(-1) as Finding
@@ -775,7 +804,8 @@ async function findingToTask($: EngineInterface, id: string): Promise<void> {
 }
 
 async function toggleFinding($: EngineInterface, id: string): Promise<void> {
-  const f = await changeFinding($, id, x => (x.status === 'open' ? { ...x, status: 'dismissed' } : { ...x, status: 'open', taskId: null }))
+  const at = new Date(await $.clock.now()).toISOString()
+  const f = await changeFinding($, id, x => (x.status === 'open' ? closedFinding(x, 'not_a_bug', '', 'person', at) : reopenedFinding(x)))
   if (!f) return
   const text = f.status === 'open' ? `the person reopened finding ${id}: ${quote(f.title)}` : `the person dismissed finding ${id}: ${quote(f.title)}`
   await queueChange($, { key: `finding:${id}:status`, text })
@@ -1276,7 +1306,7 @@ async function startBoard($: EngineInterface): Promise<boolean> {
       return false
     }
   }
-  for (const spec of [NOTE_FINDING_SPEC, LOG_DECISION_SPEC, SEARCH_DECISIONS_SPEC]) {
+  for (const spec of [NOTE_FINDING_SPEC, CLOSE_FINDING_SPEC, LOG_DECISION_SPEC, SEARCH_DECISIONS_SPEC]) {
     if (registeredTools.has(spec.name)) continue
     try {
       await $.tool.register(spec)
@@ -1346,6 +1376,22 @@ export const register: Register = (on, options) => {
     const f = await addFinding($, input.title, 'claude', { detail: input.detail, location: input.location, severity: input.severity })
     return { result: `Noted finding ${f.id} (${f.severity}) on the project board: ${f.title}` }
   }).catch(() => ({ deny: 'The project board could not note the finding.' }))
+
+  // Claude's close_finding: an open or tasked finding closes as fixed or as not
+  // a bug, with Claude's note; the person sees it in the Bugs tab and can reopen it.
+  on('tool.run', { tool: CLOSE_FINDING_TOOL }, async ($, e) => {
+    const input = closeInput(e as unknown as Record<string, unknown>)
+    if (typeof input === 'string') return { deny: input }
+    const held = (await read($, boardAtom)).findings.find(f => f.id === input.id)
+    if (!held) return { deny: `No finding ${input.id} is on this session's board.` }
+    if (isClosed(held)) return { deny: `Finding ${input.id} is closed already (${held.status === 'fixed' ? 'fixed' : 'not a bug'}).` }
+    const at = new Date(await $.clock.now()).toISOString()
+    const f = await changeFinding($, input.id, x => (isClosed(x) ? x : closedFinding(x, input.outcome, input.note, 'claude', at)))
+    if (!f || f.closedAt !== at) return { deny: `Finding ${input.id} changed meanwhile; read the board and try again.` }
+    const how = input.outcome === 'fixed' ? 'fixed' : 'not a bug'
+    tellPerson($, `Claude closed bug ${f.id} as ${how}: ${f.title}`)
+    return { result: `Closed finding ${f.id} as ${how}: ${f.title}. The person sees it in the board's Bugs tab with your note and can reopen it.` }
+  }).catch(() => ({ deny: 'The project board could not close the finding.' }))
 
   // Claude's log_decision: a decision the person gave (unconfirmed until they
   // confirm it) or an open question for them; Claude is told its id.

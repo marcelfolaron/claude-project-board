@@ -92,7 +92,10 @@ copy: a change there reaches a session at its next `/reload-plugins` or start, w
   ![The PRs tab with no open PR yet](docs/screenshots/prs.png)
 
 - **Bugs.** Findings noted for later. Claude notes them with its `note_finding` tool without stopping
-  its work; you add them by hand. Edit one, make it a task, or dismiss it.
+  its work; you add them by hand. Edit one, make it a task, or dismiss it. Claude closes one with
+  its `close_finding` tool, as fixed (with the PR or commit) or as not a bug (with the reason); a
+  finding made a task closes as fixed when its task is completed. A close shows in the closed list
+  with who closed it and why, a toast tells you, and Reopen puts it back.
 
   ![The Bugs tab with one open finding Claude noted](docs/screenshots/bugs.png)
 
@@ -178,7 +181,8 @@ command's result, and the delete refusal as the tool's error.
   next message; it does not show as a message in the transcript. A decision you make, confirm,
   reopen, withdraw or write in the Decisions tab goes at once, and an idle session starts a turn to
   read it (one turn for a quick run of presses); a running turn reads it at its next step.
-- **Three tools:** `note_finding` (a bug for later), `log_decision` (a decision you gave, or a
+- **Four tools:** `note_finding` (a bug for later), `close_finding` (a bug fixed, or not a bug, with
+  the reason), `log_decision` (a decision you gave, or a
   question for you) and `search_decisions` (looks up the session's and the project's decision logs
   before Claude asks you something; every result says its status, who it is from and, for a project
   decision, whether it is pinned). Claude Code lists them as `mcp__project-board__note_finding` and

@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import { applyPrView, checksSummary, mergeTargets, mergedSince, newPr, prsFromRows, prTarget, verdictOf } from './prs'
-import { byUrgency, findingInput, findingTask, newFindingId } from './findings'
+import { byUrgency, closedByTasks, closedFinding, closeInput, findingInput, findingTask, newFindingId, reopenedFinding } from './findings'
 
 const URL = 'https://github.com/example-org/example-app/pull/6412'
 
@@ -51,7 +51,7 @@ test('checks, review and the newest Codex verdict come from gh pr view', async (
 })
 
 test('findings: ids, input, the task a finding becomes, high first', async () => {
-  const f = (id: string, severity: 'low' | 'medium' | 'high') => ({ id, title: id, detail: '', location: '', severity, status: 'open' as const, taskId: null, by: 'claude' as const, at: '' })
+  const f = (id: string, severity: 'low' | 'medium' | 'high') => ({ id, title: id, detail: '', location: '', severity, status: 'open' as const, taskId: null, by: 'claude' as const, at: '', closedBy: '' as const, closeNote: '', closedAt: '' })
   expect(newFindingId([f('f1', 'low'), f('f7', 'low')])).toBe('f8')
   expect(findingInput({ title: '  ' })).toBe('A finding needs a title.')
   expect(findingInput({ title: 'x', severity: 'urgent' })).toMatchObject({ title: 'x', severity: 'medium' })
@@ -60,6 +60,30 @@ test('findings: ids, input, the task a finding becomes, high first', async () =>
     description: 'grows\n\nWhere: a.ts:3\n\nFrom finding f2 (high) on the project board.',
   })
   expect(byUrgency([f('f1', 'low'), f('f2', 'high'), f('f3', 'medium')]).map(x => x.id)).toEqual(['f2', 'f3', 'f1'])
+})
+
+test('closing findings: the input, fixed or not a bug, reopen, and a completed task closes its finding', async () => {
+  const f = (id: string, fields: Record<string, unknown> = {}) =>
+    ({ id, title: id, detail: '', location: '', severity: 'medium' as const, status: 'open' as const, taskId: null, by: 'claude' as const, at: '', closedBy: '' as const, closeNote: '', closedAt: '', ...fields }) as Parameters<typeof closedFinding>[0]
+  expect(closeInput({ id: '3', outcome: 'fixed', note: 'x' })).toBe('Give the id of the finding to close, as the Bugs tab shows it (f3).')
+  expect(closeInput({ id: 'f3', outcome: 'done', note: 'x' })).toBe('Say how it closes: outcome fixed or not_a_bug.')
+  expect(closeInput({ id: 'f3', outcome: 'fixed', note: '  ' })).toBe('Say why it closes in note: the PR or commit that fixed it, or why it is not a bug.')
+  expect(closeInput({ id: ' f3 ', outcome: 'not_a_bug', note: ' works as meant ' })).toEqual({ id: 'f3', outcome: 'not_a_bug', note: 'works as meant' })
+
+  expect(closedFinding(f('f1'), 'fixed', 'PR #12', 'claude', 't1')).toMatchObject({ status: 'fixed', closedBy: 'claude', closeNote: 'PR #12', closedAt: 't1' })
+  expect(closedFinding(f('f1'), 'not_a_bug', 'by design', 'claude', 't1')).toMatchObject({ status: 'dismissed', closedBy: 'claude', closeNote: 'by design' })
+  expect(reopenedFinding(f('f1', { status: 'fixed', taskId: '5', closedBy: 'task', closeNote: 'task #5 was completed', closedAt: 't1' }))).toEqual(f('f1'))
+
+  const held = [f('f1', { status: 'tasked', taskId: '5' }), f('f2', { status: 'tasked', taskId: '6' }), f('f3', { status: 'tasked', taskId: '7' }), f('f4')]
+  const tasks = [
+    { id: '5', status: 'completed' as const },
+    { id: '6', status: 'in_progress' as const },
+  ]
+  const done = closedByTasks(held, tasks, 't2')
+  expect(done.closed.map(x => x.id)).toEqual(['f1'])
+  expect(done.findings[0]).toMatchObject({ status: 'fixed', taskId: '5', closedBy: 'task', closeNote: 'task #5 was completed', closedAt: 't2' })
+  // In progress, gone from the list (deleted), or never a task: nothing closes.
+  expect(done.findings.slice(1)).toEqual(held.slice(1))
 })
 
 test('mergeTargets reads the PRs a command merges; a variable or no PR is unresolved; no gh pr merge is null', async () => {

@@ -69,6 +69,12 @@ function engine(on: On, tasks: Task[], boardText?: string, opts: { refuseRegiste
   const ghCalls: string[][] = []
   const renames: string[] = []
   const dropped = new Set<string>()
+  // The toasts the board showed the person.
+  const toasts: string[] = []
+  on('ui.toast', (_, e) => {
+    toasts.push(String(e.text))
+    return { value: undefined }
+  })
   const session = mock.session(on)
   const clock = mock.clock(on)
 
@@ -211,7 +217,7 @@ function engine(on: On, tasks: Task[], boardText?: string, opts: { refuseRegiste
   // The rows that carried the board's definition.
   const definitionRows = () => session.appended().filter(row => row.message.content.some(b => String((b as { text?: string }).text).startsWith('Project board of this session')))
   const storedBoard = () => JSON.parse(files.get(BOARD_FILE) ?? 'null') as Record<string, unknown> | null
-  return { pane, store, putStore, storeHooks, allRows, definitionRows, agentConvos, agentList, files, write, taskCalls, renames, dropped, session, clock, rows, storedBoard, registers: () => registers, convo, sends, submits, ghViews, ghCalls }
+  return { pane, toasts, store, putStore, storeHooks, allRows, definitionRows, agentConvos, agentList, files, write, taskCalls, renames, dropped, session, clock, rows, storedBoard, registers: () => registers, convo, sends, submits, ghViews, ghCalls }
 }
 
 const taskKeys = async (ui: { findAll: (q: { type: string }) => Promise<{ key: string | undefined }[]> }) =>
@@ -717,6 +723,64 @@ test("Claude's note_finding puts a finding on the board; the person makes it a t
   expect((box.storedBoard()?.findings as Record<string, unknown>[])[0]).toMatchObject({ status: 'tasked', taskId: '5' })
   await box.clock.advance(3000)
   expect(box.rows()[0]).toContain('the person made finding f1 task #5')
+  await ui.unmount()
+})
+
+test("Claude's close_finding closes a finding with its note; the person sees it and reopens it", async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const tool = $.tool.run as unknown as (input: Record<string, unknown>) => Promise<unknown>
+  await tool({ tool: 'mcp__project-board__note_finding', tool_use_id: 'n1', title: 'Leak in the poll', severity: 'high' })
+  await tool({ tool: 'mcp__project-board__note_finding', tool_use_id: 'n2', title: 'Odd label' })
+  const close = (input: Record<string, unknown>) => tool({ tool: 'mcp__project-board__close_finding', tool_use_id: 'c', ...input })
+
+  expect(await close({ id: 'f1', outcome: 'fixed' })).toMatchObject({ deny: 'Say why it closes in note: the PR or commit that fixed it, or why it is not a bug.' })
+  expect(await close({ id: 'f9', outcome: 'fixed', note: 'PR #1' })).toMatchObject({ deny: "No finding f9 is on this session's board." })
+  expect(await close({ id: 'f1', outcome: 'fixed', note: 'PR #6810 merged' })).toMatchObject({
+    result: "Closed finding f1 as fixed: Leak in the poll. The person sees it in the board's Bugs tab with your note and can reopen it.",
+  })
+  expect(await close({ id: 'f2', outcome: 'not_a_bug', note: 'the label is the API name' })).toMatchObject({ result: expect.stringContaining('Closed finding f2 as not a bug') })
+  expect(await close({ id: 'f1', outcome: 'fixed', note: 'again' })).toMatchObject({ deny: 'Finding f1 is closed already (fixed).' })
+  expect((box.storedBoard()?.findings as Record<string, unknown>[]).map(f => [f.id, f.status, f.closedBy, f.closeNote])).toEqual([
+    ['f1', 'fixed', 'claude', 'PR #6810 merged'],
+    ['f2', 'dismissed', 'claude', 'the label is the API name'],
+  ])
+  expect(box.toasts).toEqual(['Claude closed bug f1 as fixed: Leak in the poll', 'Claude closed bug f2 as not a bug: Odd label'])
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-bugs' })
+  expect((await ui.find({ key: 'toggle-closed-findings' }))?.text).toContain('Tasked and closed  2')
+  await ui.press({ key: 'toggle-closed-findings' })
+  expect((await ui.find({ key: 'finding-f1' }))?.text).toContain('✓ fixed')
+  await ui.press({ key: 'finding-f1' })
+  expect(await ui.find({ type: 'Text', text: /· fixed by Claude / })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^PR #6810 merged$/ })).toBeDefined()
+  await ui.press({ key: 'finding-dismiss' })
+  expect((box.storedBoard()?.findings as Record<string, unknown>[])[0]).toMatchObject({ status: 'open', taskId: null, closedBy: '', closeNote: '', closedAt: '' })
+  await box.clock.advance(3000)
+  expect(box.rows()[0]).toContain('the person reopened finding f1')
+  await ui.unmount()
+})
+
+test('a finding made a task closes as fixed when its task is completed', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const tool = $.tool.run as unknown as (input: Record<string, unknown>) => Promise<unknown>
+  await tool({ tool: 'mcp__project-board__note_finding', tool_use_id: 'n1', title: 'Leak in the poll' })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-bugs' })
+  await ui.press({ key: 'finding-f1' })
+  await ui.press({ key: 'finding-task' })
+  expect((box.storedBoard()?.findings as Record<string, unknown>[])[0]).toMatchObject({ status: 'tasked', taskId: '5' })
+
+  // Work on the task closes nothing; completing it does.
+  await $.tool.call({ tool: 'TaskUpdate', taskId: '5', status: 'in_progress' } as never)
+  await box.clock.settle()
+  expect((box.storedBoard()?.findings as Record<string, unknown>[])[0]).toMatchObject({ status: 'tasked' })
+  await $.tool.call({ tool: 'TaskUpdate', taskId: '5', status: 'completed' } as never)
+  await box.clock.settle()
+  expect((box.storedBoard()?.findings as Record<string, unknown>[])[0]).toMatchObject({ status: 'fixed', taskId: '5', closedBy: 'task', closeNote: 'task #5 was completed' })
+  expect(box.toasts).toEqual(['Bug f1 closed as fixed: task #5 was completed.'])
   await ui.unmount()
 })
 

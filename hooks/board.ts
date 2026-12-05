@@ -101,7 +101,9 @@ function parseAgent(a: Record<string, unknown>): AgentEntry | null {
 function parseFinding(f: Record<string, unknown>): Finding | null {
   if (!isString(f.id) || !isString(f.title)) return null
   const severity = f.severity === 'low' || f.severity === 'high' ? f.severity : 'medium'
-  const status = f.status === 'tasked' || f.status === 'dismissed' ? f.status : 'open'
+  const status = f.status === 'tasked' || f.status === 'fixed' || f.status === 'dismissed' ? f.status : 'open'
+  const isClosed = status === 'fixed' || status === 'dismissed'
+  const closedBy = isClosed && (f.closedBy === 'claude' || f.closedBy === 'person' || f.closedBy === 'task') ? f.closedBy : isClosed ? 'person' : ''
   return {
     id: f.id,
     title: f.title,
@@ -112,6 +114,9 @@ function parseFinding(f: Record<string, unknown>): Finding | null {
     taskId: isString(f.taskId) ? f.taskId : null,
     by: f.by === 'person' ? 'person' : 'claude',
     at: str(f.at),
+    closedBy,
+    closeNote: isClosed ? str(f.closeNote) : '',
+    closedAt: isClosed ? str(f.closedAt) : '',
   }
 }
 
@@ -322,6 +327,7 @@ export function definitionText(board: BoardFile, tasks: readonly TaskRow[], pins
     if (planModeFile !== '') lines.push(`- the plan file plan mode wrote: ${planModeFile}`)
     for (const w of waiting) lines.push(`- waiting on a reply from ${w.peer} to the message sent ${w.at}: ${quote(firstLine(w.text))}`)
     for (const f of findings) lines.push(`- open finding ${f.id} (${f.severity}): ${f.title}${f.location !== '' ? ` at ${f.location}` : ''}`)
+    if (findings.length > 0) lines.push('- a finding you fixed, or found is not a bug, you close with mcp__project-board__close_finding')
     for (const d of unconfirmed) lines.push(`- decision ${d.id}, recorded by Claude, not yet confirmed by the person: ${d.question} → ${d.answer}`)
     for (const d of asked) lines.push(`- decision ${d.id} waits for the person: ${d.question} (options: ${d.options.map(o => o.label).join('; ')})`)
   }
@@ -342,7 +348,7 @@ export const DELETE_REFUSAL =
   'The project board does not let Claude delete tasks: only the person deletes them, in the board pane. If the work of this task is done, mark it completed (TaskUpdate, status completed). If it is a duplicate or no longer needed, mark it completed and say so in its subject. If work is left, keep it open and change its subject to say what is left.'
 
 export const TOOLS_NOTE =
-  "This session's project board gives you two tools. If you see only their names, load them with ToolSearch (select:mcp__project-board__log_decision,mcp__project-board__note_finding). Before you ask the person to decide something, search the log with mcp__project-board__search_decisions: they may have decided it. mcp__project-board__log_decision is the session's decision log: every time you ask the person to decide something, blocking or not, post it there too (the question, the options with what each does, your recommendation) and name its id in your chat question; when the person answers in chat, record the answer against that id with their exact words as `quote`. Answers given through AskUserQuestion are logged by the board itself. mcp__project-board__note_finding notes a bug or problem outside the current task, to fix later, without stopping your work. " + TASK_RULE
+  "This session's project board gives you two tools. If you see only their names, load them with ToolSearch (select:mcp__project-board__log_decision,mcp__project-board__note_finding). Before you ask the person to decide something, search the log with mcp__project-board__search_decisions: they may have decided it. mcp__project-board__log_decision is the session's decision log: every time you ask the person to decide something, blocking or not, post it there too (the question, the options with what each does, your recommendation) and name its id in your chat question; when the person answers in chat, record the answer against that id with their exact words as `quote`. Answers given through AskUserQuestion are logged by the board itself. mcp__project-board__note_finding notes a bug or problem outside the current task, to fix later, without stopping your work; mcp__project-board__close_finding closes one once it is fixed (name the PR or commit) or found not to be a bug. " + TASK_RULE
 
 // The open tasks as one string: a nudge is sent once for each set of them.
 export const openTasksSignature = (tasks: readonly TaskRow[]): string =>

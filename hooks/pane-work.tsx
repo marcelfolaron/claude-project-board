@@ -142,7 +142,7 @@ function findingRow(E: ElementTable, act: PaneActions, f: Finding) {
       <Text wrap="truncate-end" dimColor={!isOpen} strikethrough={f.status === 'dismissed'}>
         {f.title}
       </Text>
-      <Text dimColor>{f.status === 'tasked' && f.taskId !== null ? `  → #${f.taskId}` : ''}</Text>
+      <Text dimColor>{f.status === 'tasked' && f.taskId !== null ? `  → #${f.taskId}` : f.status === 'fixed' ? '  ✓ fixed' : ''}</Text>
     </Button>
   )
 }
@@ -172,14 +172,22 @@ export function bugsView(E: ElementTable, m: PaneModel, act: PaneActions) {
       </Box>
       {closed.length === 0 ? null : (
         <Box flexDirection="column">
-          <Button key="toggle-closed-findings" label="Tasked and dismissed" plain onPress={() => act.toggleHandled()}>
-            <Text dimColor>{`${m.view.showHandled ? '▾' : '▸'} Tasked and dismissed  ${closed.length}`}</Text>
+          <Button key="toggle-closed-findings" label="Tasked and closed" plain onPress={() => act.toggleHandled()}>
+            <Text dimColor>{`${m.view.showHandled ? '▾' : '▸'} Tasked and closed  ${closed.length}`}</Text>
           </Button>
           {m.view.showHandled ? closed.map(f => findingRow(E, act, f)) : null}
         </Box>
       )}
     </Box>
   )
+}
+
+// What closed a finding, for its detail line: fixed or not a bug, by whom, when.
+function closedText(f: Finding): string {
+  if (f.status !== 'fixed' && f.status !== 'dismissed') return ''
+  const what = f.status === 'fixed' ? 'fixed' : f.closedBy === 'claude' ? 'not a bug' : 'dismissed'
+  const who = f.closedBy === 'claude' ? ' by Claude' : f.closedBy === 'task' ? ' with its task' : f.closedBy === 'person' ? ' by you' : ''
+  return ` · ${what}${who}${f.closedAt !== '' ? ` ${when(f.closedAt)} UTC` : ''}`
 }
 
 export function findingEditor(E: ElementTable, m: PaneModel, act: PaneActions, f: Finding) {
@@ -196,13 +204,14 @@ export function findingEditor(E: ElementTable, m: PaneModel, act: PaneActions, f
     />
   )
   const origin = f.by === 'claude' ? 'noted by Claude' : 'noted by you'
-  const status = f.status === 'tasked' && f.taskId !== null ? ` · task #${f.taskId}` : f.status === 'dismissed' ? ' · dismissed' : ''
+  const status = f.status === 'tasked' && f.taskId !== null ? ` · task #${f.taskId}` : closedText(f)
 
   return (
     <Box flexDirection="column">
       <Button key="finding-back" label="← Bugs" plain dimColor onPress={() => act.closeFinding()} />
-      <Box marginTop={1} marginBottom={1}>
+      <Box flexDirection="column" marginTop={1} marginBottom={1}>
         <Text dimColor>{`${f.id} · ${origin} ${when(f.at)} UTC${status}`}</Text>
+        {f.closeNote !== '' ? <Text wrap="wrap">{f.closeNote}</Text> : null}
       </Box>
       {field('title', 'Title')}
       <Select key={`finding-severity-${f.id}`} label="Severity" options={SEVERITY_OPTIONS} value={f.severity} onSelect={value => act.setFinding(f.id, 'severity', value)} />

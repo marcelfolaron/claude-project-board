@@ -39,6 +39,19 @@ test('goals move within the list', async () => {
 
 test('a board of a later version or another session is declined; version 1 is upgraded', async () => {
   expect(parseBoard(JSON.stringify({ ...EMPTY_BOARD, sessionId: 's1' }), 's1')?.sessionId).toBe('s1')
+  // Findings: a fixed one keeps who closed it and why; one dismissed before 0.4.8 reads as the person's; a closed state's fields go with it.
+  const findings = [
+    { id: 'f1', title: 'a', status: 'fixed', closedBy: 'claude', closeNote: 'PR #9', closedAt: 't1' },
+    { id: 'f2', title: 'b', status: 'dismissed' },
+    { id: 'f3', title: 'c', status: 'open', closedBy: 'claude', closeNote: 'stale', closedAt: 't0' },
+    { id: 'f4', title: 'd', status: 'resolved' },
+  ]
+  expect(parseBoard(JSON.stringify({ ...EMPTY_BOARD, sessionId: 's1', findings }), 's1')?.findings).toMatchObject([
+    { id: 'f1', status: 'fixed', closedBy: 'claude', closeNote: 'PR #9', closedAt: 't1' },
+    { id: 'f2', status: 'dismissed', closedBy: 'person', closeNote: '', closedAt: '' },
+    { id: 'f3', status: 'open', closedBy: '', closeNote: '', closedAt: '' },
+    { id: 'f4', status: 'open', closedBy: '' },
+  ])
   expect(parseBoard(JSON.stringify({ ...EMPTY_BOARD, version: 3, sessionId: 's1' }), 's1')).toBe(null)
   const v1 = { version: 1, sessionId: 's1', name: 'N', background: '', goals: [], order: ['2'], definitionRow: 'u1', updatedAt: '' }
   expect(parseBoard(JSON.stringify(v1), 's1')).toEqual({ ...EMPTY_BOARD, sessionId: 's1', name: 'N', order: ['2'], definitionRow: 'u1' })

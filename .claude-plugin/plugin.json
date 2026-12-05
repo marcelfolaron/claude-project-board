@@ -1,6 +1,6 @@
 {
   "name": "project-board",
-  "version": "0.4.7",
+  "version": "0.4.8",
   "description": "A sidebar pane for the session: every task (edit, reorder, add, delete), a project definition Claude reads again after each compaction, messages with other sessions, the session's PRs, findings for later, and its decision log",
   "author": {
     "name": "Marcel Folaron"

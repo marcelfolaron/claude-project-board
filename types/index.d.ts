@@ -100,11 +100,19 @@ export type Finding = {
   detail: string
   location: string
   severity: Severity
-  status: 'open' | 'tasked' | 'dismissed'
+  // fixed and dismissed are closed: fixed by a change, or not a bug.
+  status: 'open' | 'tasked' | 'fixed' | 'dismissed'
   // The task it became.
   taskId: string | null
   by: 'claude' | 'person'
   at: string
+  // Who closed it: Claude (close_finding), the person (the pane), or its task
+  // being completed; '' while it is open or tasked.
+  closedBy: '' | 'claude' | 'person' | 'task'
+  // Why it closed: the PR or commit that fixed it, why it is not a bug, or the
+  // task that was completed; '' while it is open or tasked.
+  closeNote: string
+  closedAt: string
 }
 
 export type DecisionOption = { label: string; effect: string }
