@@ -18,6 +18,7 @@ import type { AgentDetail, AgentEntry, BoardFile, Decision, Finding, MessageEntr
 import {
   EMPTY_BOARD,
   INITIAL_VIEW,
+  DECISIONS_IN_FULL,
   DELETE_REFUSAL,
   firstLine,
   mergeNote,
@@ -111,6 +112,9 @@ let following: Promise<void> = Promise.resolve()
 let canWrite = true
 // The line a Codex review starts with (the `codex_marker` option).
 let codexMarker = DEFAULT_CODEX_MARKER
+// How many of the newest decisions the definition gives in full (the
+// `decisions_in_full` option); the earlier ones go by id and first words.
+let decisionsInFull = DECISIONS_IN_FULL
 // One PR read pass at a time; a pass asked for while one runs is skipped.
 let isReadingPrs = false
 
@@ -318,8 +322,9 @@ async function sendDefinition($: EngineInterface, board: BoardFile, pins: readon
   const { repo } = await whereProject($)
   const now = new Set((pins ?? []).map(p => p.id))
   const unpinned = pins === null ? [] : parsePinsTold(board.pinsTold).filter(p => !now.has(p.id))
+  const told = { now: new Date(await $.clock.now()).toISOString(), decisionsInFull }
   const sent = (await $.session.append({
-    message: { type: 'user', content: [{ type: 'text', text: definitionText(board, tasks, pins ?? [], repo, unpinned) }] },
+    message: { type: 'user', content: [{ type: 'text', text: definitionText(board, tasks, pins ?? [], repo, unpinned, told) }] },
   })) as { uuid?: string; deny?: string }
   if (sent.deny !== undefined || sent.uuid === undefined) {
     await showNotice($, `Claude was not sent the board: ${sent.deny ?? 'the append answered no row id'}`)
@@ -491,7 +496,8 @@ async function syncNow($: EngineInterface, wereRowsDropped: boolean): Promise<vo
   const pins = await currentPins($)
   const board = await read($, boardAtom)
   const hasPins = pins !== null && pins.length > 0
-  const needsDefinition = !isBoardEmpty(board) || hasPins || parsePinsTold(board.pinsTold).length > 0 || (hasTracked(board) && (wereRowsDropped || board.definitionRow !== null))
+  const at = new Date(await $.clock.now()).toISOString()
+  const needsDefinition = !isBoardEmpty(board) || hasPins || parsePinsTold(board.pinsTold).length > 0 || (hasTracked(board, at) && (wereRowsDropped || board.definitionRow !== null))
   if (needsDefinition && !(await definitionIsLive($, board))) {
     await sendDefinition($, board, pins)
     return
@@ -872,9 +878,15 @@ async function decide($: EngineInterface, id: string, answer: string, words: str
   await decisionChanged($, id, { key: `decision:${id}`, text: `the person decided ${id}: ${decisionText(d)}${said}` })
 }
 
+// A confirm changes nothing for the work: Claude recorded the answer from the
+// person's own words and acts on it already. Its note goes at once and starts
+// no turn (measured 2026-12-07: each such turn read the session's whole
+// context, about 250,000 tokens, to answer that nothing changed).
 async function confirmDecision($: EngineInterface, id: string): Promise<void> {
   const d = await changeDecision($, id, x => ({ ...x, isConfirmed: true }))
-  if (d) await decisionChanged($, id, { key: `decision:${id}`, text: `the person confirmed decision ${id}: ${decisionText(d)}` })
+  if (!d) return
+  await queueChange($, { key: `decision:${id}`, text: `the person confirmed decision ${id}: ${decisionText(d)}` })
+  await flushChanges($)
 }
 
 // Decide again: back to an open question with the same options.
@@ -1368,6 +1380,8 @@ export const register: Register = (on, options) => {
   codexMarker = typeof marker === 'string' && marker.trim() !== '' ? marker : DEFAULT_CODEX_MARKER
   const minutes = (options as Record<string, unknown>).idle_nudge_minutes
   idleNudgeMinutes = typeof minutes === 'number' && Number.isFinite(minutes) ? minutes : 0
+  const inFull = (options as Record<string, unknown>).decisions_in_full
+  decisionsInFull = typeof inFull === 'number' && Number.isFinite(inFull) && inFull >= 0 ? inFull : DECISIONS_IN_FULL
 
   // Claude's note_finding: the finding goes on the board; Claude is told its id.
   on('tool.run', { tool: NOTE_FINDING_TOOL }, async ($, e) => {

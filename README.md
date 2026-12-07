@@ -147,8 +147,10 @@ the nudge comes `idle_nudge_minutes` after the restart.
 ## Task list upkeep
 
 Claude is asked to keep the task list current: mark a task completed with `TaskUpdate` when its work
-is done, keep it open while work is left, and never delete one. The idle nudge and the board's first
-note to each session say so. Claude's deletes are refused (see Tasks).
+is done, keep it open while work is left, and never delete one. When it marks a task completed it
+cuts the description to one line (what was done, and the PR or commit): Claude Code sends every
+task with its description again in each task reminder, the completed ones too. The idle nudge and
+the board's first note to each session say so. Claude's deletes are refused (see Tasks).
 
 **After a merge.** When a command of the main conversation runs `gh pr merge` with a PR number, URL
 or `owner/repo#12` (`-R`/`--repo` included), the board reads each named PR with `gh pr view` after
@@ -172,6 +174,23 @@ command's result, and the delete refusal as the tool's error.
   and, under a separate label, what the board tracked from the conversation (whom the session waits
   on, open findings, open or unconfirmed decisions). It is sent at the first turn after you set
   something on the Project tab, and again at the next turn when a compaction removed it.
+  It is kept small, because it is sent again after every compaction:
+  - **Decisions:** the `decisions_in_full` decisions you decided last go in full. The 40 decided
+    before them go as one line each (its id, its date and the first 100 characters of its
+    question), and Claude is told to read one with `search_decisions` (a query that is one id,
+    `d12`, gives that decision) before it acts on its subject or asks you about it. Older ones are
+    counted, and Claude is told to search the log by words before it asks you to decide something
+    or acts where you may have decided. So the definition stays the same size as the log grows.
+    Pinned project decisions always go in full: pin what every later turn must hold.
+  - **Waiting on a reply:** a send with no answer is told for 24 hours, by its first 160 characters.
+    The Messages tab keeps it until you stop waiting.
+  - **Active milestone:** the first goal not done. Claude is told to work on it until it is done or
+    you move it, to add, split and reorder its tasks as the work needs, and not to start other work
+    unless you tell it to (a request from another session, a follow-up to a side question,
+    something it noticed): it answers in one reply, notes the work as a finding and goes on. Order
+    the goals on the Project tab to set which one is active. The board cannot hold back a message
+    from another session (no hook of it sits on a delivery), so this is a rule Claude is given, not
+    a gate.
 - **Change notes:** what you change in the pane goes as one note, 3 s after your last change: a new
   task, a description with its full text, a new background, a reply you sent, a PR you added, a
   decision you made, an edit of the plan (Claude is told to read the plan again).
@@ -179,8 +198,10 @@ command's result, and the delete refusal as the tool's error.
   are gone (see Idle nudge).
 - **When:** a note waits for the session's next model request. In an idle session it goes with your
   next message; it does not show as a message in the transcript. A decision you make, confirm,
-  reopen, withdraw or write in the Decisions tab goes at once, and an idle session starts a turn to
-  read it (one turn for a quick run of presses); a running turn reads it at its next step.
+  reopen, withdraw or write in the Decisions tab goes at once. For one you make, reopen, withdraw
+  or write, an idle session starts a turn to read it (one turn for a quick run of presses); a
+  running turn reads it at its next step. A confirm starts no turn: Claude recorded that answer
+  from your own words and acts on it already, and a turn reads the session's whole context.
 - **Four tools:** `note_finding` (a bug for later), `close_finding` (a bug fixed, or not a bug, with
   the reason), `log_decision` (a decision you gave, or a
   question for you) and `search_decisions` (looks up the session's and the project's decision logs
@@ -198,6 +219,7 @@ Subagents do not get the definition; only the main conversation does.
 | --- | --- | --- |
 | `codex_marker` | `## Codex review` | The PRs tab shows the `### ` line of the newest review whose text starts with this. |
 | `idle_nudge_minutes` | `10` | How long a session sits idle with open tasks before the board tells it to go on. `0` turns it off. |
+| `decisions_in_full` | `10` | How many of the decisions you decided last the definition gives Claude in full. The 40 before them go as one line each and are read with `search_decisions`; older ones are counted. `0` sends none in full. |
 
 ## Files
 
@@ -220,6 +242,9 @@ Fixed values in the code (`hooks/register.tsx`, `hooks/messages.ts`); change the
 | Message text kept | the first 500 characters; the whole message stays in the conversation |
 | PR status read | every 3 min while the PRs tab shows, when the tab opens, and on Refresh; merged and closed PRs are not read again |
 | Decision log | one per session; the log is the record; the decided list is paged to what fits the pane |
+| Decisions told to Claude in full | the 10 decided last (option `decisions_in_full`) |
+| Decisions told to Claude as one line | the 40 decided before those, each by its id, date and first 100 characters; older ones as a count |
+| A send with no answer, told to Claude | for 24 hours, by its first 160 characters; the Messages tab keeps it |
 | Project log | one per repository; only pinned decisions go to Claude, the rest through search |
 | Idle nudge | after 10 minutes idle with open tasks (option `idle_nudge_minutes`), once per set of open tasks |
 | Merge check | one `gh pr view` per PR a main-conversation `gh pr merge` names, after the command; a merge named by a variable reads the tracked open PRs in the background |

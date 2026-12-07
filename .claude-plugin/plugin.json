@@ -1,6 +1,6 @@
 {
   "name": "project-board",
-  "version": "0.4.8",
+  "version": "0.5.0",
   "description": "A sidebar pane for the session: every task (edit, reorder, add, delete), a project definition Claude reads again after each compaction, messages with other sessions, the session's PRs, findings for later, and its decision log",
   "author": {
     "name": "Marcel Folaron"
@@ -24,6 +24,13 @@
       "type": "number",
       "title": "Nudge an idle session after (minutes)",
       "description": "When the session has been idle this long (since its last turn ended, or since it started or resumed), no subagent is at work and tasks are still open, the board tells it to go on with them, once for each set of open tasks. 0 turns it off.",
+      "default": 10,
+      "min": 0
+    },
+    "decisions_in_full": {
+      "type": "number",
+      "title": "Decisions told to Claude in full",
+      "description": "After each compaction the board tells Claude the session's decisions again. This many of the ones decided last go in full; the 40 before them go as one line each (id, date, first words) that Claude reads with search_decisions; older ones are counted. 0 sends none in full.",
       "default": 10,
       "min": 0
     }

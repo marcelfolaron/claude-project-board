@@ -80,6 +80,11 @@ test('search: every word, any case, over question, answer, words and options; ea
   expect(searchDecisions(log, '   ')).toEqual([])
   // Words that sit in different entries match none: every word must be in one.
   expect(searchDecisions(log, 'scope pane')).toEqual([])
+  // A query that is one id gives that decision and no other, whatever its words hold.
+  expect(searchDecisions(log, 'd3').map(d => d.id)).toEqual(['d3'])
+  expect(searchDecisions(log, ' D3 ').map(d => d.id)).toEqual(['d3'])
+  expect(searchDecisions([...log, { ...log[0]!, id: 'd30' }], 'd3').map(d => d.id)).toEqual(['d3'])
+  expect(searchDecisions(log, 'd99')).toEqual([])
   expect(decisionResultLine(log[0]!)).toBe("- d1 [decided; the person's answer to a question; 2026-12-01] Decision log scope? → Per project")
   expect(decisionResultLine(log[1]!)).toContain('[decided, not yet confirmed by the person; recorded by Claude;')
   expect(decisionResultLine(log[2]!)).toContain('[open, waits for the person;')
