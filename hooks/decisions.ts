@@ -144,11 +144,14 @@ export const LOG_DECISION_SPEC = {
   },
 } as const
 
-type Searchable = Pick<Decision, 'question' | 'answer' | 'words' | 'recommendation' | 'options'>
+type Searchable = Pick<Decision, 'id' | 'question' | 'answer' | 'words' | 'recommendation' | 'options'>
 
 // The decisions whose question, answer, words or options hold every word of
-// the query (any case), in log order; withdrawn ones too, labelled.
+// the query (any case), in log order; withdrawn ones too, labelled. A query
+// that is one id (d12, p3) finds the decision with that id and no other.
 export function searchDecisions<T extends Searchable>(log: readonly T[], query: string): T[] {
+  const id = /^[dp]\d+$/i.exec(query.trim())?.[0].toLowerCase()
+  if (id !== undefined) return log.filter(d => d.id.toLowerCase() === id)
   const words = query
     .toLowerCase()
     .split(/\s+/)
@@ -190,10 +193,10 @@ export const SEARCH_DECISIONS_SPEC = {
   // one it keeps, and Claude must know it exists before it asks the person.
   isDeferred: false,
   description:
-    "Searches this session's decision log on the project board: what the person decided, open questions to them, decisions Claude recorded that they have not confirmed. Before you ask the person to decide something, search for it: they may have decided it already. Every word of the query must appear. Each result says its status and who it is from.",
+    "Searches this session's decision log on the project board: what the person decided, open questions to them, decisions Claude recorded that they have not confirmed. Before you ask the person to decide something, search for it: they may have decided it already. Every word of the query must appear; a query that is one id (d12) gives that decision in full. Each result says its status and who it is from.",
   inputSchema: {
     type: 'object',
-    properties: { query: { type: 'string', description: 'Words the decision holds, such as "decision log scope".' } },
+    properties: { query: { type: 'string', description: 'Words the decision holds, such as "decision log scope", or one id, such as "d12".' } },
     required: ['query'],
   },
 } as const

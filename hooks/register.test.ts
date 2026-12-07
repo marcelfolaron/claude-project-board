@@ -1221,6 +1221,45 @@ test('a decision change in the pane goes at once and starts one turn in an idle 
   await ui.unmount()
 })
 
+test('a confirm sends its note at once and starts no turn in an idle session', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  await $.session.start(START)
+  const logDecision = $.tool.run as unknown as (input: Record<string, unknown>) => Promise<unknown>
+  await logDecision({ tool: 'mcp__project-board__log_decision', tool_use_id: 'c1', question: 'Scope?', answer: 'per session', quote: 'one log per session, please' })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-decisions' })
+  await $.turn.start({ text: 'hi', turnId: 't1' })
+  await $.turn.complete(endTurn('t1'))
+  await ui.press({ key: 'decision-d1' })
+  await ui.press({ key: 'decision-confirm' })
+  expect((box.storedBoard()?.decisions as Record<string, unknown>[])[0]).toMatchObject({ isConfirmed: true })
+  // The note went without the 3 s wait; the idle session was asked for no turn.
+  expect(box.rows().at(-1)).toContain('the person confirmed decision d1: "Scope?" → "per session"')
+  expect(box.submits).toEqual([])
+  await ui.unmount()
+})
+
+test('the definition gives decisions_in_full decisions in full, the earlier ones by id; a search by id gives one in full', { options: { decisions_in_full: 1 } }, async ($, on) => {
+  const at = '2026-12-01T01:00:00.000Z'
+  const decisions = [1, 2, 3].map(n => ({ id: `d${n}`, sourceId: '', question: `Question ${n}?`, options: [], recommendation: '', status: 'decided', answer: `answer ${n}`, words: '', by: 'person', isConfirmed: true, at, decidedAt: `2026-12-01T01:00:0${n}.000Z` }))
+  const box = engine(on, TASK_LIST, JSON.stringify(board({ name: 'N', decisions })))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: false })
+  await $.turn.start({ text: 'hi', turnId: 't0' })
+  const told = box.rows().join('\n')
+  expect(told).toContain('- 2 earlier decisions, each by its id, date and first words.')
+  expect(told).toContain('  - d1 (2026-12-01): Question 1?')
+  expect(told).toContain('  - d2 (2026-12-01): Question 2?')
+  expect(told).not.toContain('answer 1')
+  expect(told).not.toContain('answer 2')
+  expect(told).toContain('- d3 (2026-12-01): Question 3? → answer 3')
+
+  const search = $.tool.run as unknown as (input: Record<string, unknown>) => Promise<{ result?: string }>
+  const found = await search({ tool: 'mcp__project-board__search_decisions', tool_use_id: 's1', query: 'd1' })
+  expect(found.result).toContain('1 decision holds "d1":')
+  expect(found.result).toContain('Question 1? → answer 1')
+  expect(found.result).not.toContain('Question 2?')
+})
+
 
 
 

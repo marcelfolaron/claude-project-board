@@ -1,7 +1,26 @@
 import { expect, test } from 'claude-code/testing'
 
-import type { TaskRow } from '../types'
-import { addChange, definitionText, dropSent, EMPTY_BOARD, mergeNote, moveGoal, moveTask, nudgeText, orderedTasks, parseBoard, placeInGroup, TASK_RULE, TOOLS_NOTE } from './board'
+import type { Decision, MessageEntry, TaskRow } from '../types'
+import {
+  addChange,
+  DECISIONS_IN_FULL,
+  DECISIONS_LISTED,
+  definitionText,
+  dropSent,
+  EMPTY_BOARD,
+  hasTracked,
+  mergeNote,
+  MILESTONE_RULE,
+  moveGoal,
+  moveTask,
+  nudgeText,
+  orderedTasks,
+  parseBoard,
+  placeInGroup,
+  TASK_RULE,
+  toldWaiting,
+  TOOLS_NOTE,
+} from './board'
 import { folderSignature, isClaudeDelete, parseTaskFile } from './tasks'
 
 const row = (id: string, status: TaskRow['status']): TaskRow => ({
@@ -96,6 +115,113 @@ test("a decision Claude recorded is the person's only once they confirm it", asy
   expect(confirmed).toContain('- d1 (2026-12-01): Scope? → per session. Their words: "yes, per session"')
 })
 
+const decided = (n: number, question = `Question ${n}?`): Decision => ({
+  id: `d${n}`,
+  sourceId: '',
+  question,
+  options: [],
+  recommendation: '',
+  status: 'decided',
+  answer: `answer ${n}`,
+  words: '',
+  by: 'person',
+  isConfirmed: true,
+  at: '',
+  decidedAt: `2026-12-01T00:00:${String(n).padStart(2, '0')}Z`,
+  movedTo: '',
+})
+
+test('the definition gives the newest decisions in full and the earlier ones by id and first words', async () => {
+  const decisions = [decided(1, `${'long '.repeat(40)}question?`), decided(2), decided(3), decided(4)]
+  const text = definitionText({ ...EMPTY_BOARD, decisions }, [], [], '', [], { decisionsInFull: 2 })
+  expect(text).toContain('- 2 earlier decisions, each by its id, date and first words. mcp__project-board__search_decisions with the id gives one in full')
+  // The first 100 characters of the first line, then the mark that it was cut.
+  expect(text).toContain(`  - d1 (2026-12-01): ${'long '.repeat(20)}…`)
+  expect(text).not.toContain(`${'long '.repeat(21)}`)
+  expect(text).toContain('  - d2 (2026-12-01): Question 2?')
+  expect(text).not.toContain('answer 2')
+  expect(text).toContain('- d3 (2026-12-01): Question 3? → answer 3')
+  expect(text).toContain('- d4 (2026-12-01): Question 4? → answer 4')
+
+  // The count not given: DECISIONS_IN_FULL of them in full.
+  const many = Array.from({ length: DECISIONS_IN_FULL + 1 }, (_, n) => decided(n + 1))
+  const byDefault = definitionText({ ...EMPTY_BOARD, decisions: many }, [])
+  expect(byDefault).toContain('- 1 earlier decision, each by its id')
+  expect(byDefault).toContain('  - d1 (2026-12-01): Question 1?')
+  expect(byDefault).not.toContain('answer 1\n')
+  expect(byDefault).toContain(`- d${DECISIONS_IN_FULL + 1} (2026-12-01): Question ${DECISIONS_IN_FULL + 1}? → answer ${DECISIONS_IN_FULL + 1}`)
+
+  // As many as the log holds, or more: every one in full, and no list of earlier ones.
+  const few = definitionText({ ...EMPTY_BOARD, decisions: [decided(1), decided(2)] }, [], [], '', [], { decisionsInFull: 2 })
+  expect(few).not.toContain('earlier decision')
+  expect(few).toContain('- d1 (2026-12-01): Question 1? → answer 1')
+
+  // 0: none in full.
+  const none = definitionText({ ...EMPTY_BOARD, decisions: [decided(1), decided(2)] }, [], [], '', [], { decisionsInFull: 0 })
+  expect(none).toContain('- 2 earlier decisions')
+  expect(none).not.toContain('→ answer')
+
+  // More than the list holds: the oldest are counted, not listed, and the
+  // definition says to search the log for them.
+  const log = Array.from({ length: 2 + DECISIONS_LISTED + 3 }, (_, n) => decided(n + 1))
+  const long = definitionText({ ...EMPTY_BOARD, decisions: log }, [], [], '', [], { decisionsInFull: 2 })
+  expect(long).toContain('- 3 older decisions are in the log only. Search it by words (mcp__project-board__search_decisions) before you ask')
+  expect(long).toContain(`- ${DECISIONS_LISTED} earlier decisions, each by its id`)
+  expect(long).not.toContain('  - d3 (')
+  expect(long).toContain('  - d4 (2026-12-01): Question 4?')
+  expect(long).toContain(`  - d${DECISIONS_LISTED + 3} (`)
+  expect(long).toContain(`- d${DECISIONS_LISTED + 4} (2026-12-01): Question ${DECISIONS_LISTED + 4}? → answer ${DECISIONS_LISTED + 4}`)
+  const oneOlder = definitionText({ ...EMPTY_BOARD, decisions: log.slice(0, DECISIONS_LISTED + 1) }, [], [], '', [], { decisionsInFull: 0 })
+  expect(oneOlder).toContain('- 1 older decision is in the log only.')
+
+  // A decision decided last is among the newest, wherever it stands in the log.
+  const late = [{ ...decided(1), decidedAt: '2026-12-02T00:00:00Z' }, decided(2), decided(3)]
+  const lateText = definitionText({ ...EMPTY_BOARD, decisions: late }, [], [], '', [], { decisionsInFull: 1 })
+  expect(lateText).toContain('- d1 (2026-12-02): Question 1? → answer 1')
+  expect(lateText).toContain('  - d3 (2026-12-01): Question 3?')
+  expect(lateText).not.toContain('answer 3')
+})
+
+test('a send with no answer is told for 24 hours, by its first 160 characters', async () => {
+  const sent = (id: string, peer: string, at: string, text: string): MessageEntry => ({ id, dir: 'out', peer, address: '', text, at, isHandled: false })
+  const old = sent('o1', 'old-session', '2026-12-01T00:00:00.000Z', 'An old ask')
+  const fresh = sent('o2', 'new-session', '2026-12-06T12:00:00.000Z', `${'x'.repeat(200)}\nsecond line`)
+  const now = '2026-12-07T00:00:00.000Z'
+  expect(toldWaiting([old, fresh], now).map(m => m.id)).toEqual(['o2'])
+  // No time given: all of them, as the Messages tab lists them.
+  expect(toldWaiting([old, fresh]).map(m => m.id)).toEqual(['o1', 'o2'])
+  // 24 hours old to the millisecond is still told; one millisecond more is not.
+  expect(toldWaiting([sent('o3', 'edge', '2026-12-06T00:00:00.000Z', 'x')], now).map(m => m.id)).toEqual(['o3'])
+  expect(toldWaiting([sent('o4', 'edge', '2026-12-05T23:59:59.999Z', 'x')], now)).toEqual([])
+  // A time that does not parse is no proof of age.
+  expect(toldWaiting([sent('o5', 'edge', '', 'x')], now).map(m => m.id)).toEqual(['o5'])
+
+  const text = definitionText({ ...EMPTY_BOARD, messages: [old, fresh] }, [], [], '', [], { now })
+  expect(text).not.toContain('old-session')
+  expect(text).toContain(`- waiting on a reply from new-session to the message sent 2026-12-06T12:00:00.000Z: "${'x'.repeat(160)}…"`)
+  expect(text).not.toContain('second line')
+
+  // A board that holds only an old send has nothing to tell.
+  expect(hasTracked({ ...EMPTY_BOARD, messages: [old] }, now)).toBe(false)
+  expect(hasTracked({ ...EMPTY_BOARD, messages: [old] })).toBe(true)
+  expect(hasTracked({ ...EMPTY_BOARD, messages: [fresh] }, now)).toBe(true)
+})
+
+test('the first goal not done is the active milestone; a board with every goal done or none names no milestone', async () => {
+  const goals = [
+    { id: 'g1', text: 'S2 from the local file', isDone: true },
+    { id: 'g2', text: 'API manager', isDone: false },
+    { id: 'g3', text: 'Full-text checks', isDone: false },
+  ]
+  const text = definitionText({ ...EMPTY_BOARD, goals }, [])
+  expect(text).toContain('- [x] S2 from the local file\n- [ ] API manager\n- [ ] Full-text checks\nActive milestone (the first goal not done): API manager\n')
+  expect(text).toContain(MILESTONE_RULE)
+  expect(MILESTONE_RULE).toContain('is not started unless the person tells you to start it')
+  expect(MILESTONE_RULE).toContain('mcp__project-board__note_finding')
+  expect(definitionText({ ...EMPTY_BOARD, goals: goals.map(g => ({ ...g, isDone: true })) }, [])).not.toContain('Active milestone')
+  expect(definitionText({ ...EMPTY_BOARD, name: 'N' }, [])).not.toContain('Active milestone')
+})
+
 test('mergeNote lists the open tasks that name a merged PR, else the ones in progress, else nothing', async () => {
   const task = (id: string, status: TaskRow['status'], subject: string, description = ''): TaskRow => ({ ...row(id, status), subject, description })
   const tasks = [
@@ -123,6 +249,8 @@ test('the idle nudge and the first note carry the task rule', async () => {
   expect(nudgeText(10, [row('1', 'pending')], [])).toContain(TASK_RULE)
   expect(TOOLS_NOTE.endsWith(TASK_RULE)).toBe(true)
   expect(TASK_RULE).toContain('Never delete a task')
+  // A completed task stays (d13), with a description of one line.
+  expect(TASK_RULE).toContain('When you mark a task completed, cut its description to one line')
 })
 
 test("only the engine's delete is Claude's: the pane's own delete and other updates pass", async () => {

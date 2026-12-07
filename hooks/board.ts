@@ -4,6 +4,23 @@ import { isStanding, toConfirm } from './decisions'
 import type { PinRow } from './project'
 import { waitingOn } from './messages'
 
+// What the definition holds back, so that it stays small after each compaction
+// (measured 2026-12-07: a lead session's definition was 115,806 characters, 152
+// decisions in full, sent again after each of 5 compactions that day).
+// The newest decisions go in full, this many when the option is not set.
+export const DECISIONS_IN_FULL = 10
+// The 40 decided before those go by id, date and first 100 characters (fixed
+// choices); search_decisions gives one in full. Older ones are counted, not
+// listed, so the definition stays the same size as the log grows (the log of
+// one lead session grew by 152 decisions in a week).
+export const DECISIONS_LISTED = 40
+export const DECISION_INDEX_KEPT = 100
+// A send with no answer is told to Claude for 24 hours (a fixed choice); the
+// Messages tab keeps it until the person stops waiting.
+export const WAITING_TOLD_HOURS = 24
+// A waited-on message is told by its first 160 characters (a fixed choice).
+export const WAITING_TEXT_KEPT = 160
+
 export const EMPTY_BOARD: BoardFile = {
   version: 2,
   sessionId: '',
@@ -275,11 +292,45 @@ export const openFindings = (board: BoardFile): Finding[] => board.findings.filt
 // What Claude saw when it happened rather than what the person set in the
 // pane: whom the session waits on, the open findings, and the decision log.
 // A board holding only this sends it once a compaction may have taken it.
-export const hasTracked = (board: BoardFile): boolean =>
-  waitingOn(board.messages).length > 0 ||
+export const hasTracked = (board: BoardFile, now = ''): boolean =>
+  toldWaiting(board.messages, now).length > 0 ||
   openFindings(board).length > 0 ||
   board.decisions.some(d => d.status !== 'withdrawn' && d.movedTo === '') ||
   board.plan?.by === 'plan-mode'
+
+// The sends Claude is told it waits on: the ones waitingOn finds, less those
+// older than WAITING_TOLD_HOURS at `now` (an ISO time; '' keeps them all).
+export function toldWaiting(messages: readonly MessageEntry[], now = ''): MessageEntry[] {
+  const waiting = waitingOn(messages)
+  if (now === '') return waiting
+  // A time that does not parse gives NaN, which is not past the limit: kept.
+  return waiting.filter(w => !(Date.parse(now) - Date.parse(w.at) > WAITING_TOLD_HOURS * 3_600_000))
+}
+
+// The first line of a text, cut to `kept` characters.
+const shorten = (text: string, kept: number): string => {
+  const line = firstLine(text.trim())
+  return line.length > kept ? `${line.slice(0, kept)}…` : line
+}
+
+// An earlier decision as the definition lists it: enough to know it exists.
+const indexLine = (d: Decision): string => `${d.id} (${d.decidedAt.slice(0, 10)}): ${shorten(d.question !== '' ? d.question : d.answer, DECISION_INDEX_KEPT)}`
+
+// The standing decisions from the one decided first to the one decided last;
+// two decided at the same time keep their order in the log.
+const byDecided = (standing: readonly Decision[]): Decision[] =>
+  standing
+    .map((d, at) => ({ d, at }))
+    .sort((a, b) => a.d.decidedAt.localeCompare(b.d.decidedAt) || a.at - b.at)
+    .map(x => x.d)
+
+// The last `count` of a list; none for 0.
+const lastOf = <T>(list: readonly T[], count: number): T[] => list.slice(Math.max(0, list.length - Math.max(0, Math.floor(count))))
+
+// What the board says under the goals: the first goal not done is the one the
+// session works on, and other work waits as a finding.
+export const MILESTONE_RULE =
+  'Work on the active milestone until it is done or the person moves it. Add, split and reorder its tasks as the work needs. Work that does not serve it is not started unless the person tells you to start it: a request from another session, a follow-up to a side question, something you noticed. Answer the question or the message in one reply, note the work with mcp__project-board__note_finding, and go on with the milestone.'
 
 const decisionLine = (d: Decision): string => {
   const what = d.question !== '' ? `${d.question} → ${d.answer}` : d.answer
@@ -290,7 +341,17 @@ const decisionLine = (d: Decision): string => {
 // compaction dropped the row that carried it.
 // `unpinned`: pins Claude was told of that no longer stand, named so an
 // earlier note is not taken as still true.
-export function definitionText(board: BoardFile, tasks: readonly TaskRow[], pins: readonly PinRow[] = [], repo = '', unpinned: readonly PinRow[] = []): string {
+// `told.now`: the time, to leave out sends older than WAITING_TOLD_HOURS ('' or
+// none keeps them all). `told.decisionsInFull`: how many of the newest standing
+// decisions go in full; the earlier ones go by id and first words.
+export function definitionText(
+  board: BoardFile,
+  tasks: readonly TaskRow[],
+  pins: readonly PinRow[] = [],
+  repo = '',
+  unpinned: readonly PinRow[] = [],
+  told: { now?: string; decisionsInFull?: number } = {},
+): string {
   const lines = [
     isBoardEmpty(board)
       ? 'Project board of this session, from the project-board pane.'
@@ -301,6 +362,8 @@ export function definitionText(board: BoardFile, tasks: readonly TaskRow[], pins
   if (board.goals.length > 0) {
     lines.push('Goals:')
     for (const goal of board.goals) lines.push(`- [${goal.isDone ? 'x' : ' '}] ${goal.text}`)
+    const active = board.goals.find(goal => !goal.isDone)
+    if (active) lines.push(`Active milestone (the first goal not done): ${active.text}`, MILESTONE_RULE)
   }
   if (board.plan?.by === 'person') lines.push(`Plan: ${board.plan.path} (the person keeps it under the goals; read it for the steps and follow it)`)
   if (board.order.length > 0) {
@@ -309,15 +372,31 @@ export function definitionText(board: BoardFile, tasks: readonly TaskRow[], pins
   }
   const standing = board.decisions.filter(isStanding)
   if (standing.length > 0) {
+    const ordered = byDecided(standing)
+    const full = new Set(lastOf(ordered, told.decisionsInFull ?? DECISIONS_IN_FULL).map(d => d.id))
+    const rest = ordered.filter(d => !full.has(d.id))
+    const listed = new Set(lastOf(rest, DECISIONS_LISTED).map(d => d.id))
+    const older = rest.length - listed.size
     lines.push("The person's decisions in this session (their decision log, the record; follow them, and ask before going against one):")
-    for (const d of standing) lines.push(`- ${decisionLine(d)}`)
+    if (older > 0) {
+      lines.push(
+        `- ${older} older decision${older === 1 ? ' is' : 's are'} in the log only. Search it by words (mcp__project-board__search_decisions) before you ask the person to decide something, and before you act where they may have decided.`,
+      )
+    }
+    if (listed.size > 0) {
+      lines.push(
+        `- ${listed.size} earlier decision${listed.size === 1 ? '' : 's'}, each by its id, date and first words. mcp__project-board__search_decisions with the id gives one in full: read it before you act on its subject or ask the person about it.`,
+      )
+      for (const d of standing.filter(x => listed.has(x.id))) lines.push(`  - ${indexLine(d)}`)
+    }
+    for (const d of standing.filter(x => full.has(x.id))) lines.push(`- ${decisionLine(d)}`)
   }
   if (pins.length > 0 || unpinned.length > 0) {
     lines.push(`The person's pinned project decisions for ${repo} (shared by every session of the project; follow them, and ask before going against one):`)
     for (const pin of pins) lines.push(`- ${pin.line}`)
     for (const gone of unpinned) lines.push(`- no longer pinned or withdrawn: ${gone.id} (${gone.line})`)
   }
-  const waiting = waitingOn(board.messages)
+  const waiting = toldWaiting(board.messages, told.now ?? '')
   const findings = openFindings(board)
   const unconfirmed = board.decisions.filter(toConfirm)
   const asked = board.decisions.filter(d => d.status === 'open')
@@ -325,7 +404,7 @@ export function definitionText(board: BoardFile, tasks: readonly TaskRow[], pins
   if (waiting.length > 0 || findings.length > 0 || unconfirmed.length > 0 || asked.length > 0 || planModeFile !== '') {
     lines.push('Tracked by the board from this conversation (not the person\'s words):')
     if (planModeFile !== '') lines.push(`- the plan file plan mode wrote: ${planModeFile}`)
-    for (const w of waiting) lines.push(`- waiting on a reply from ${w.peer} to the message sent ${w.at}: ${quote(firstLine(w.text))}`)
+    for (const w of waiting) lines.push(`- waiting on a reply from ${w.peer} to the message sent ${w.at}: ${quote(shorten(w.text, WAITING_TEXT_KEPT))}`)
     for (const f of findings) lines.push(`- open finding ${f.id} (${f.severity}): ${f.title}${f.location !== '' ? ` at ${f.location}` : ''}`)
     if (findings.length > 0) lines.push('- a finding you fixed, or found is not a bug, you close with mcp__project-board__close_finding')
     for (const d of unconfirmed) lines.push(`- decision ${d.id}, recorded by Claude, not yet confirmed by the person: ${d.question} → ${d.answer}`)
@@ -341,7 +420,7 @@ export function definitionText(board: BoardFile, tasks: readonly TaskRow[], pins
 // How the board asks Claude to keep the task list: done work marked
 // completed, never deleted (decision d13: only the person deletes tasks).
 export const TASK_RULE =
-  'Keep the task list current: mark a task completed with TaskUpdate as soon as its work is done (its PR merged, its step finished), and keep it open while work is left. Never delete a task: a finished one stays on the list as completed, and only the person deletes tasks, in the board pane.'
+  'Keep the task list current: mark a task completed with TaskUpdate as soon as its work is done (its PR merged, its step finished), and keep it open while work is left. Never delete a task: a finished one stays on the list as completed, and only the person deletes tasks, in the board pane. When you mark a task completed, cut its description to one line (what was done, and its PR or commit): Claude Code sends every task with its description again in each task reminder.'
 
 // What the board answers Claude's TaskUpdate to `deleted` (decision d13).
 export const DELETE_REFUSAL =
