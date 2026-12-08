@@ -21,6 +21,7 @@ import {
   toldWaiting,
   TOOLS_NOTE,
 } from './board'
+import { GOAL_TAG_RULE } from './goals'
 import { folderSignature, isClaudeDelete, parseTaskFile } from './tasks'
 
 const row = (id: string, status: TaskRow['status']): TaskRow => ({
@@ -214,8 +215,21 @@ test('the first goal not done is the active milestone; a board with every goal d
     { id: 'g3', text: 'Full-text checks', isDone: false },
   ]
   const text = definitionText({ ...EMPTY_BOARD, goals }, [])
-  expect(text).toContain('- [x] S2 from the local file\n- [ ] API manager\n- [ ] Full-text checks\nActive milestone (the first goal not done): API manager\n')
-  expect(text).toContain(MILESTONE_RULE)
+  expect(text).toContain('- [x] g1: S2 from the local file\n- [ ] g2: API manager\n- [ ] g3: Full-text checks\nActive milestone (the first goal not done): g2: API manager\n')
+  expect(text).toContain(`${MILESTONE_RULE}\n${GOAL_TAG_RULE}\n`)
+  // No task is open without a tag: no line about them.
+  expect(text).not.toContain('no goal tag')
+  // The open tasks from before the goals are named, so Claude gives each its tag.
+  const tasks = [{ ...row('1', 'pending'), subject: '[g2] Rows' }, row('2', 'pending'), row('3', 'in_progress'), row('4', 'completed')]
+  expect(definitionText({ ...EMPTY_BOARD, goals }, tasks)).toContain(`${GOAL_TAG_RULE}\n2 open tasks have no goal tag (#2, #3): give each its tag with TaskUpdate (subject) before you start it or rename it.\n`)
+  expect(definitionText({ ...EMPTY_BOARD, goals: goals.map(g => ({ ...g, isDone: true })) }, tasks)).not.toContain(GOAL_TAG_RULE)
+  // A goal Claude added keeps its mark through the board file; the person's carry none.
+  const stored = JSON.stringify({ version: 2, sessionId: 's1', goals: [...goals, { id: 'g4', text: 'Books', isDone: false, by: 'claude' }, { id: 'g5', text: 'Odd', isDone: false, by: 'someone' }] })
+  expect(parseBoard(stored, 's1')?.goals.slice(2)).toEqual([
+    { id: 'g3', text: 'Full-text checks', isDone: false },
+    { id: 'g4', text: 'Books', isDone: false, by: 'claude' },
+    { id: 'g5', text: 'Odd', isDone: false },
+  ])
   expect(MILESTONE_RULE).toContain('is not started unless the person tells you to start it')
   expect(MILESTONE_RULE).toContain('mcp__project-board__note_finding')
   expect(definitionText({ ...EMPTY_BOARD, goals: goals.map(g => ({ ...g, isDone: true })) }, [])).not.toContain('Active milestone')

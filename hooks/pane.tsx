@@ -17,6 +17,7 @@ import { bugsView, findingEditor, prDetail, prsView } from './pane-work'
 import { toConfirm } from './decisions'
 import { isOpenPr } from './prs'
 import { STATUS_GLYPH, STATUS_LABEL } from './tasks'
+import { activeGoal, countsByTag, summaryLine, tasksOf } from './goals'
 
 export type PaneModel = {
   board: BoardFile
@@ -295,6 +296,8 @@ function taskList(E: ElementTable, m: PaneModel, act: PaneActions) {
   // The ids line up: each is padded to the longest shown.
   const idWidth = Math.max(0, ...m.tasks.map(t => t.id.length + 1))
   const rows = (list: readonly TaskRow[]) => list.map(t => taskRow(E, act, t, idWidth))
+  // While a goal is open: where the open tasks are filed.
+  const summary = summaryLine(m.tasks, m.board.goals)
 
   return (
     <Box flexDirection="column">
@@ -309,6 +312,11 @@ function taskList(E: ElementTable, m: PaneModel, act: PaneActions) {
           onSubmit={text => act.addTask(text)}
         />
       </Box>
+      {summary === '' ? null : (
+        <Box marginBottom={1}>
+          <Text dimColor>{summary}</Text>
+        </Box>
+      )}
       {m.tasks.length === 0 ? <Text dimColor>No tasks in this session yet.</Text> : null}
       {active.length > 0 ? section(E, 'In progress', String(active.length), 'claude', rows(active)) : null}
       {pending.length > 0 ? section(E, 'Pending', String(pending.length), undefined, rows(pending)) : null}
@@ -389,11 +397,20 @@ function taskEditor(E: ElementTable, m: PaneModel, act: PaneActions, task: TaskR
   )
 }
 
-function goalRow(E: ElementTable, act: PaneActions, goal: Goal) {
+// A goal's row: its id (a task names it as `[g2]`), then whether it is the
+// active milestone, how many of its tasks are open, and who added it.
+function goalRow(E: ElementTable, m: PaneModel, act: PaneActions, goal: Goal) {
   const { Button, Text } = E
+  const isActive = activeGoal(m.board.goals)?.id === goal.id
+  const open = countsByTag(m.tasks, m.board.goals).get(goal.id)?.open ?? 0
+  const notes = [isActive ? 'active' : '', open > 0 ? `${open} open` : '', goal.by === 'claude' ? 'by Claude' : ''].filter(note => note !== '').join(', ')
   return (
     <Button key={`goal-${goal.id}`} plain onPress={() => act.openGoal(goal.id)}>
       <Text color={goal.isDone ? 'success' : undefined}>{goal.isDone ? '✓' : '□'}</Text>
+      {' '}
+      <Text color={isActive ? 'claude' : undefined} dimColor={!isActive}>
+        {notes === '' ? goal.id : `${goal.id} (${notes})`}
+      </Text>
       {' '}
       <Text wrap="truncate-end" dimColor={goal.isDone} strikethrough={goal.isDone}>
         {goal.text}
@@ -430,7 +447,7 @@ function projectView(E: ElementTable, m: PaneModel, act: PaneActions) {
         />
       </Box>
       {section(E, 'Goals', m.board.goals.length > 0 ? `${done} of ${m.board.goals.length} done` : '', 'claude', [
-        ...m.board.goals.map(g => goalRow(E, act, g)),
+        ...m.board.goals.map(g => goalRow(E, m, act, g)),
         <Input
           key={`add-goal-${m.board.goals.length}`}
           label="Add"
@@ -448,6 +465,9 @@ function projectView(E: ElementTable, m: PaneModel, act: PaneActions) {
 
 function goalEditor(E: ElementTable, m: PaneModel, act: PaneActions, goal: Goal) {
   const { Box, Button, Input, Text } = E
+  // The tasks whose subject opens with this goal's tag, in board order.
+  const filed = tasksOf(m.tasks, m.board.goals, goal.id)
+  const open = filed.filter(t => t.status !== 'completed').length
 
   return (
     <Box flexDirection="column">
@@ -476,6 +496,24 @@ function goalEditor(E: ElementTable, m: PaneModel, act: PaneActions, goal: Goal)
         <Button key="goal-delete" label="Delete" plain onPress={() => act.deleteGoal(goal.id)}>
           <Text color="error">✕ Delete</Text>
         </Button>
+      </Box>
+      <Box flexDirection="column" marginTop={1}>
+        {goal.by === 'claude' ? <Text dimColor>Added by Claude.</Text> : null}
+        {filed.length === 0 ? (
+          <Text dimColor>{`No task carries [${goal.id}] yet.`}</Text>
+        ) : (
+          section(
+            E,
+            'Tasks of this goal',
+            `${open} open of ${filed.length}`,
+            undefined,
+            filed.map(t => (
+              <Text key={`goal-task-${t.id}`} wrap="truncate-end" dimColor={t.status === 'completed'}>
+                {`${STATUS_GLYPH[t.status]} #${t.id} ${t.subject}`}
+              </Text>
+            )),
+          )
+        )}
       </Box>
     </Box>
   )

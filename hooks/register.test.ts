@@ -372,7 +372,7 @@ test('a turn sends the definition when no row carries it, and never twice', asyn
   await $.turn.start({ text: 'hi', turnId: 't1' })
   expect(box.rows()).toHaveLength(1)
   expect(box.rows()[0]).toContain('Name: Board mod')
-  expect(box.rows()[0]).toContain('- [ ] Ship stage 1')
+  expect(box.rows()[0]).toContain('- [ ] g1: Ship stage 1')
 
   // The row still anchors: nothing more.
   await $.turn.start({ text: 'again', turnId: 't2' })
@@ -411,7 +411,7 @@ test('the project tab saves the name, renames the session and keeps goals', asyn
   await box.clock.advance(3000)
   // The definition carries the name and goals; their change lines are not repeated.
   expect(box.rows()).toHaveLength(1)
-  expect(box.rows()[0]).toContain('- [x] Tasks pane')
+  expect(box.rows()[0]).toContain('- [x] g1: Tasks pane')
   await ui.unmount()
 })
 
@@ -679,6 +679,113 @@ test("Claude's task deletes are refused before they run, in the main loop and in
   expect(box.files.has(`${TASKS}/3.json`)).toBe(true)
   await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'completed' } as never)
   expect(box.taskCalls).toContainEqual({ tool: 'TaskUpdate', taskId: '1', status: 'completed' })
+  await box.clock.settle()
+})
+
+const TWO_GOALS = [
+  { id: 'g1', text: 'Ship stage 1', isDone: false },
+  { id: 'g2', text: 'Ship stage 2', isDone: false },
+]
+
+const FILED: Task[] = [
+  { id: '1', subject: '[g1] Write tests', status: 'pending' },
+  { id: '2', subject: '[g2] Later work', status: 'pending' },
+  { id: '3', subject: 'Old task', status: 'pending' },
+  { id: '4', subject: '[no-goal] Deploy check', status: 'pending' },
+]
+
+test("while a goal is open, Claude's new task needs a goal tag, in the main loop and in a subagent; with every goal done it does not", async ($, on) => {
+  const box = engine(on, FILED, JSON.stringify(board({ goals: TWO_GOALS })))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  for (const agent of [{}, { agentId: 'a1' }]) {
+    const none = (await $.tool.call({ tool: 'TaskCreate', subject: 'Look into the cache', description: '', ...agent } as never)) as { deny?: string }
+    expect(none.deny).toContain('did not add this task: its subject names no goal')
+    expect(none.deny).toContain('Open goals of this board: g1 (the active milestone): Ship stage 1; g2: Ship stage 2.')
+    const unknown = (await $.tool.call({ tool: 'TaskCreate', subject: '[g9] Elsewhere', description: '', ...agent } as never)) as { deny?: string }
+    expect(unknown.deny).toContain('[g9] is no goal of this board')
+  }
+  expect(box.taskCalls.filter(c => c.tool === 'TaskCreate')).toEqual([])
+
+  for (const subject of ['[g1] Build the gate', '[g2] For later', '[no-goal] Review for docs-session']) {
+    const ran = (await $.tool.call({ tool: 'TaskCreate', subject, description: '' } as never)) as { deny?: string }
+    expect(ran.deny).toBeUndefined()
+  }
+  expect(box.taskCalls.filter(c => c.tool === 'TaskCreate').map(c => c.subject)).toEqual(['[g1] Build the gate', '[g2] For later', '[no-goal] Review for docs-session'])
+  await box.clock.settle()
+})
+
+test('with no goal, or every goal done, a task needs no tag', async ($, on) => {
+  const box = engine(on, FILED, JSON.stringify(board({ goals: TWO_GOALS.map(g => ({ ...g, isDone: true })) })))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(((await $.tool.call({ tool: 'TaskCreate', subject: 'Look into the cache', description: '' } as never)) as { deny?: string }).deny).toBeUndefined()
+  expect(((await $.tool.call({ tool: 'TaskUpdate', taskId: '3', status: 'in_progress' } as never)) as { deny?: string }).deny).toBeUndefined()
+  expect(box.taskCalls.map(c => c.tool)).toEqual(['TaskCreate', 'TaskUpdate'])
+  await box.clock.settle()
+})
+
+test("Claude starts only tasks of the active milestone or [no-goal] and keeps the tag through a rename; completing passes, and the person's pane is not held", async ($, on) => {
+  const box = engine(on, FILED, JSON.stringify(board({ goals: TWO_GOALS })))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const update = async (input: Record<string, unknown>) => (await $.tool.call({ tool: 'TaskUpdate', ...input } as never)) as { deny?: string }
+
+  expect((await update({ taskId: '2', status: 'in_progress' })).deny).toContain('did not start task #2: it is filed under g2, and the active milestone is g1 (Ship stage 1)')
+  expect((await update({ taskId: '2', status: 'in_progress', agentId: 'a1' })).deny).toContain('did not start task #2')
+  expect((await update({ taskId: '3', status: 'in_progress' })).deny).toContain('did not start task #3: its subject names no goal')
+  expect((await update({ taskId: '1', subject: 'Write more tests' })).deny).toContain('did not rename task #1: the new subject names no goal')
+  expect(box.taskCalls).toEqual([])
+
+  expect((await update({ taskId: '1', status: 'in_progress' })).deny).toBeUndefined()
+  expect((await update({ taskId: '4', status: 'in_progress' })).deny).toBeUndefined()
+  // The tag and the start in one call; then a start judged by the subject of now.
+  expect((await update({ taskId: '3', subject: '[g1] Old task', status: 'in_progress' })).deny).toBeUndefined()
+  expect((await update({ taskId: '2', subject: '[g1] Later work' })).deny).toBeUndefined()
+  expect((await update({ taskId: '2', status: 'in_progress' })).deny).toBeUndefined()
+  // Completing is never held.
+  expect((await update({ taskId: '2', status: 'completed', subject: 'Duplicate of #1' })).deny).toBeUndefined()
+  expect(box.taskCalls).toHaveLength(6)
+
+  // The person's own task gets the active milestone's tag when they give none.
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Active milestone g1/ }))?.text).toBe('Active milestone g1: 2 open · no goal: 1')
+  await ui.input({ key: 'add-task-4', text: 'From the pane' })
+  expect(box.taskCalls).toContainEqual({ tool: 'TaskCreate', subject: '[g1] From the pane', description: '' })
+  await ui.input({ key: 'add-task-5', text: '[g2] Mine, for later' })
+  expect(box.taskCalls).toContainEqual({ tool: 'TaskCreate', subject: '[g2] Mine, for later', description: '' })
+  // The person's own rename is not held to a tag: the board is theirs.
+  await ui.press({ key: 'task-6' })
+  await ui.input({ key: 'subject-6', text: 'No tag, my call' })
+  expect(box.taskCalls).toContainEqual({ tool: 'TaskUpdate', taskId: '6', subject: 'No tag, my call' })
+  await ui.unmount()
+  await box.clock.settle()
+})
+
+test("Claude's add_goal puts a goal at the end, marked as Claude's; the same goal twice and an empty one are refused", async ($, on) => {
+  const box = engine(on, FILED, JSON.stringify(board({ goals: TWO_GOALS })))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  // The tool is the mod's own: the generated tool types do not name it.
+  const addGoal = $.tool.run as unknown as (input: Record<string, unknown>) => Promise<{ result?: string; deny?: string }>
+  const ran = await addGoal({ tool: 'mcp__project-board__add_goal', tool_use_id: 'a1', text: ' Books in the Cites list ' })
+  expect(ran.result).toContain("Added goal g3 at the end of the board's goals: Books in the Cites list.")
+  expect(ran.result).toContain('The active milestone stays g1')
+  expect(box.storedBoard()?.goals).toEqual([...TWO_GOALS, { id: 'g3', text: 'Books in the Cites list', isDone: false, by: 'claude' }])
+  expect(box.toasts).toContain('Claude added goal g3: Books in the Cites list')
+
+  expect((await addGoal({ tool: 'mcp__project-board__add_goal', tool_use_id: 'a2', text: 'books in the  cites list' })).deny).toBe('Goal g3 on the board says this already: Books in the Cites list')
+  expect((await addGoal({ tool: 'mcp__project-board__add_goal', tool_use_id: 'a3', text: ' ' })).deny).toBe('A goal needs words.')
+  expect((box.storedBoard()?.goals as unknown[]).length).toBe(3)
+
+  // Claude may file a task under its goal, and not start it before the goal is active.
+  expect(((await $.tool.call({ tool: 'TaskCreate', subject: '[g3] Ask the books API', description: '' } as never)) as { deny?: string }).deny).toBeUndefined()
+  expect(((await $.tool.call({ tool: 'TaskUpdate', taskId: '5', status: 'in_progress' } as never)) as { deny?: string }).deny).toContain('it is filed under g3, and the active milestone is g1')
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-project' })
+  expect((await ui.find({ key: 'goal-g1' }))?.text).toContain('g1 (active, 1 open)')
+  expect((await ui.find({ key: 'goal-g3' }))?.text).toContain('g3 (1 open, by Claude)')
+  await ui.press({ key: 'goal-g3' })
+  expect((await ui.find({ type: 'Text', text: /Added by Claude/ }))?.text).toBe('Added by Claude.')
+  expect((await ui.find({ type: 'Text', text: /Ask the books API/ }))?.text).toContain('#5 [g3] Ask the books API')
+  await ui.unmount()
   await box.clock.settle()
 })
 

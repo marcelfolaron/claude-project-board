@@ -69,11 +69,17 @@ copy: a change there reaches a session at its next `/reload-plugins` or start, w
   `TaskUpdate`, so the engine's own list stays correct. Only you delete tasks, here: Claude's
   `TaskUpdate` to `deleted` (main conversation or subagent) is refused before it runs, with the
   instruction to mark the task completed when its work is done and to keep it open when work is left.
+  While a goal is open, each task names its goal at the start of its title (`[g2] Build the gate`,
+  or `[no-goal]`): see Goal tags. The line under "Add" counts the open tasks of the active
+  milestone, of other goals, under `[no-goal]` and with no tag. A task you add here with no tag
+  gets the active milestone's.
 - **Project.** Name, background and goals of the session, and its plan. When you save the name, the
   board also renames the session (`/rename`). The plan shows under the goals as markdown: the file
   Claude wrote in plan mode, found by itself, or a markdown file you link. "Edit" opens it in a
   field; "save" writes the file, unless it changed on disk since you opened it (then nothing is
   written and your text stays in the field).
+  Each goal's row shows its id, whether it is the active milestone, how many of its tasks are open,
+  and "by Claude" for a goal Claude added. A goal's page lists the tasks filed under it.
 
   ![The Project tab: name, background and goals](docs/screenshots/project.png)
 
@@ -164,6 +170,31 @@ after an update finds every tracked PR merged since the last one).
 No note comes for a PR merged before the command (a command that only quotes `gh pr merge`), a
 `--auto` merge that has not landed, a subagent's merge, or when no task is open to name.
 
+## Goal tags
+
+While at least one goal is open, every task belongs to a goal, and the board holds Claude to it. A
+task names its goal at the start of its title: `[g2] Build the gate`. The ids are on the Project tab.
+
+- **New tasks:** Claude's `TaskCreate` (main conversation or subagent) with no tag, with a tag that
+  is no goal of the board, or under a goal that is done is refused before it runs. The refusal lists
+  the open goals and tells Claude to pick the tag itself, not to ask you.
+- **`[no-goal]`:** the tag for work that belongs to no goal: something you asked for directly, or
+  upkeep the session owes (a timed check, a deploy check, a review another session asked for). It is
+  not for work Claude noticed; that is a finding.
+- **Starting a task:** Claude's `TaskUpdate` to in progress is refused unless the task is under the
+  active milestone or `[no-goal]`. A task of a later goal waits until you tick the goals before it
+  or move its goal up. A task with no tag (one from before the goals) must get its tag first; the
+  definition lists those tasks.
+- **Renaming:** Claude cannot rename an open task to a title with no tag.
+- **Always allowed:** marking any task completed, and everything you do in the pane. A task you add
+  in the pane with no tag gets the active milestone's; a finding you make a task gets `[no-goal]`.
+- **Goals from Claude:** with its `add_goal` tool Claude adds a goal at the end of the list, marked
+  "by Claude". It cannot tick, move, edit or delete a goal, so a goal it adds becomes the active
+  milestone only when the goals before it are done or you move it up.
+- **Off:** with no goal, or every goal ticked, nothing is refused.
+
+The board checks the tag, not the fit: see Known limits.
+
 ## What Claude gets
 
 The board reaches Claude as notes it adds to the conversation (`$.session.append`), shown to
@@ -190,7 +221,8 @@ command's result, and the delete refusal as the tool's error.
     something it noticed): it answers in one reply, notes the work as a finding and goes on. Order
     the goals on the Project tab to set which one is active. The board cannot hold back a message
     from another session (no hook of it sits on a delivery), so this is a rule Claude is given, not
-    a gate.
+    a gate. The goals go with their ids, and with the rule of the goal tags and the open tasks
+    that carry no tag yet (see Goal tags): that part the board does hold Claude to.
 - **Change notes:** what you change in the pane goes as one note, 3 s after your last change: a new
   task, a description with its full text, a new background, a reply you sent, a PR you added, a
   decision you made, an edit of the plan (Claude is told to read the plan again).
@@ -202,7 +234,7 @@ command's result, and the delete refusal as the tool's error.
   or write, an idle session starts a turn to read it (one turn for a quick run of presses); a
   running turn reads it at its next step. A confirm starts no turn: Claude recorded that answer
   from your own words and acts on it already, and a turn reads the session's whole context.
-- **Four tools:** `note_finding` (a bug for later), `close_finding` (a bug fixed, or not a bug, with
+- **Five tools:** `add_goal` (a goal at the end of your goals; see Goal tags), `note_finding` (a bug for later), `close_finding` (a bug fixed, or not a bug, with
   the reason), `log_decision` (a decision you gave, or a
   question for you) and `search_decisions` (looks up the session's and the project's decision logs
   before Claude asks you something; every result says its status, who it is from and, for a project
@@ -255,6 +287,9 @@ Fixed values in the code (`hooks/register.tsx`, `hooks/messages.ts`); change the
   So the board checks for a removed definition at the start of each turn only. If a compaction happens
   in the middle of a long turn, Claude does not have the definition again until the next turn starts.
 - The engine's own short task list above the prompt does not change; the pane is a second view.
+- Goal tags: the board checks that a task carries a tag, not that the task serves the goal it
+  names. Work Claude does without making a task is not held. `[no-goal]` tasks start freely, so
+  the count of them on the Tasks tab is where side work shows.
 - A merge that a script file runs (`bash merge.sh`), one named by a variable for a PR the board
   does not track, and one run in the background (the command returns before it lands) get no merge
   note; the idle nudge still lists the open tasks. A merge on GitHub is

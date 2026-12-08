@@ -3,6 +3,7 @@ import type { AgentEntry, BoardFile, Decision, Finding, Goal, MessageEntry, Pend
 import { isStanding, toConfirm } from './decisions'
 import type { PinRow } from './project'
 import { waitingOn } from './messages'
+import { GOAL_TAG_RULE, activeGoal, untaggedLine } from './goals'
 
 // What the definition holds back, so that it stays small after each compaction
 // (measured 2026-12-07: a lead session's definition was 115,806 characters, 152
@@ -190,7 +191,7 @@ export function parseBoard(text: string, sessionId: string): BoardFile | null {
     sessionId,
     name: isString(b.name) ? b.name : '',
     background: isString(b.background) ? b.background : '',
-    goals: goals.map(g => ({ id: g.id, text: g.text, isDone: g.isDone === true })),
+    goals: goals.map(g => ({ id: g.id, text: g.text, isDone: g.isDone === true, ...(g.by === 'claude' ? { by: 'claude' as const } : {}) })),
     order: Array.isArray(b.order) ? b.order.filter(isString) : [],
     definitionRow: isString(b.definitionRow) ? b.definitionRow : null,
     messages: listOf(b.messages, parseMessage),
@@ -361,9 +362,13 @@ export function definitionText(
   if (board.background.trim() !== '') lines.push('Background:', board.background.trim())
   if (board.goals.length > 0) {
     lines.push('Goals:')
-    for (const goal of board.goals) lines.push(`- [${goal.isDone ? 'x' : ' '}] ${goal.text}`)
-    const active = board.goals.find(goal => !goal.isDone)
-    if (active) lines.push(`Active milestone (the first goal not done): ${active.text}`, MILESTONE_RULE)
+    for (const goal of board.goals) lines.push(`- [${goal.isDone ? 'x' : ' '}] ${goal.id}: ${goal.text}`)
+    const active = activeGoal(board.goals)
+    if (active) {
+      lines.push(`Active milestone (the first goal not done): ${active.id}: ${active.text}`, MILESTONE_RULE, GOAL_TAG_RULE)
+      const untagged = untaggedLine(tasks, board.goals)
+      if (untagged !== null) lines.push(untagged)
+    }
   }
   if (board.plan?.by === 'person') lines.push(`Plan: ${board.plan.path} (the person keeps it under the goals; read it for the steps and follow it)`)
   if (board.order.length > 0) {
