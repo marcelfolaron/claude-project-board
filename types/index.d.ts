@@ -14,7 +14,8 @@ export type TaskRow = {
   blockedBy: string[]
 }
 
-export type Goal = { id: string; text: string; isDone: boolean }
+// `by`: 'claude' for a goal Claude added with its add_goal tool; the person's own carry none.
+export type Goal = { id: string; text: string; isDone: boolean; by?: 'claude' }
 
 // One message between this session and another session, as the board logs it.
 // Only logged: the board never holds or consumes a delivery.
