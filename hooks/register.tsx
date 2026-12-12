@@ -39,6 +39,8 @@ import {
   parseBoard,
   placeInGroup,
   quote,
+  GOAL_RULES_VERSION,
+  isRuleTellingOld,
 } from './board'
 import type { Move } from './board'
 import { agentCall, agentsFromRows, fromLive, isLive, isWorking, lostAgentsText, mergeAgents } from './agents'
@@ -47,7 +49,7 @@ import { LOG_DECISION_SPEC, SEARCH_DECISIONS_SPEC, appendDecisions, decisionInpu
 import { asVersionedRead, fromSessionDecision, newProjectId, parsePinsTold, parseProjectLog, pinChangeText, pinRows, projectEntry, repoName } from './project'
 import type { PinRow } from './project'
 import { CLOSE_FINDING_SPEC, NOTE_FINDING_SPEC, closeInput, closedByTasks, closedFinding, findingInput, findingTask, isClosed, isSeverity, newFindingId, reopenedFinding } from './findings'
-import { ADD_GOAL_SPEC, activeGoal, addGoalResult, createRefusal, goalInput, paneSubject, sameGoal, updateRefusal } from './goals'
+import { ADD_GOAL_SPEC, addGoalResult, createRefusal, goalInput, paneSubject, primaryGoal, sameGoal, secondaryStartNote, updateRefusal } from './goals'
 import { clip, messagesFromRows, peersFromListing, replyTarget } from './messages'
 import type { RowLike } from './messages'
 import { boardPane } from './pane'
@@ -76,7 +78,7 @@ const ADD_GOAL_TOOL = /^mcp__project-board__add_goal$/
 
 // A shape tag changes with every change of the value's form, so a value stored
 // by an earlier load is declined, never read in the new form.
-const boardAtom = atom({ plugin: 'project-board', key: 'board' } as const, EMPTY_BOARD, { shape: 'board-9' })
+const boardAtom = atom({ plugin: 'project-board', key: 'board' } as const, EMPTY_BOARD, { shape: 'board-10' })
 const tasksAtom = atom({ plugin: 'project-board', key: 'tasks' } as const, [] as TaskRow[], { shape: 'tasks-1' })
 const viewAtom = atom({ plugin: 'project-board', key: 'view' } as const, INITIAL_VIEW, { shape: 'view-6' })
 const peersAtom = atom({ plugin: 'project-board', key: 'peers' } as const, [] as Peer[], { shape: 'peers-1' })
@@ -334,7 +336,7 @@ async function sendDefinition($: EngineInterface, board: BoardFile, pins: readon
   }
   const definitionRow = sent.uuid
   const pinsTold = pins === null ? '' : JSON.stringify(pins)
-  await changeBoard($, b => ({ ...b, definitionRow, pinsTold }))
+  await changeBoard($, b => ({ ...b, definitionRow, pinsTold, rulesTold: GOAL_RULES_VERSION }))
   return true
 }
 
@@ -500,7 +502,8 @@ async function syncNow($: EngineInterface, wereRowsDropped: boolean): Promise<vo
   const hasPins = pins !== null && pins.length > 0
   const at = new Date(await $.clock.now()).toISOString()
   const needsDefinition = !isBoardEmpty(board) || hasPins || parsePinsTold(board.pinsTold).length > 0 || (hasTracked(board, at) && (wereRowsDropped || board.definitionRow !== null))
-  if (needsDefinition && !(await definitionIsLive($, board))) {
+  // A session told the rules of an earlier version is told these at once, not after its next compaction.
+  if (needsDefinition && (isRuleTellingOld(board) || !(await definitionIsLive($, board)))) {
     await sendDefinition($, board, pins)
     return
   }
@@ -518,8 +521,8 @@ async function settled($: EngineInterface, ran: { deny?: string; isError?: boole
 
 async function addTask($: EngineInterface, subject: string): Promise<void> {
   if (subject.trim() === '') return
-  // While a goal is open, a task the person adds with no tag is the active milestone's.
-  const text = paneSubject(subject, (await read($, boardAtom)).goals, 'active')
+  // While a goal is open, a task the person adds with no tag is the primary goal's.
+  const text = paneSubject(subject, (await read($, boardAtom)).goals, 'primary')
   const ran = await $.tool.call({ tool: 'TaskCreate', subject: text, description: '' })
   if (!(await settled($, ran, 'Adding the task'))) return
   drafts.delete('add-task')
@@ -804,7 +807,7 @@ async function findingToTask($: EngineInterface, id: string): Promise<void> {
   const f = (await read($, boardAtom)).findings.find(x => x.id === id)
   if (!f || f.status !== 'open') return
   const task = findingTask(f)
-  // A finding is work outside the milestone: while a goal is open, its task is filed under [no-goal].
+  // A finding is work outside the goals: while a goal is open, its task is filed under [no-goal].
   const subject = paneSubject(task.subject, (await read($, boardAtom)).goals, 'no-goal')
   const ran = await $.tool.call({ tool: 'TaskCreate', subject, description: task.description })
   if (!(await settled($, ran, 'Making the task'))) return
@@ -1217,15 +1220,23 @@ function run($: EngineInterface, work: Promise<unknown>, what: string): void {
 }
 
 // What the board answers Claude's TaskUpdate that renames an open task to a
-// subject with no goal tag, or starts a task outside the active milestone; null
-// lets it run. The task folder is read first: a task made or renamed a moment
-// ago is judged by its subject of now.
-async function goalRefusal($: EngineInterface, input: { taskId?: unknown; subject?: unknown; status?: unknown }): Promise<string | null> {
+// subject with no goal tag, or starts a task outside the primary and the
+// secondary goal (`refusal`), and the reminder that goes with the start of a
+// secondary task (`note`); null for each lets it run with nothing added. The
+// task folder is read first: a task made or renamed a moment ago is judged by
+// its subject of now.
+async function goalVerdict(
+  $: EngineInterface,
+  input: { taskId?: unknown; subject?: unknown; status?: unknown },
+): Promise<{ refusal: string | null; note: string | null }> {
+  const passes = { refusal: null, note: null }
   const { goals } = await read($, boardAtom)
-  if (!activeGoal(goals)) return null
-  if (typeof input.subject !== 'string' && input.status !== 'in_progress') return null
+  if (!primaryGoal(goals)) return passes
+  if (typeof input.subject !== 'string' && input.status !== 'in_progress') return passes
   await refreshTasks($, false)
-  return updateRefusal(goals, await read($, tasksAtom), input)
+  const tasks = await read($, tasksAtom)
+  const refusal = updateRefusal(goals, tasks, input)
+  return refusal !== null ? { refusal, note: null } : { refusal: null, note: secondaryStartNote(goals, tasks, input) }
 }
 
 async function refreshAfterTaskTool($: EngineInterface): Promise<void> {
@@ -1318,7 +1329,7 @@ async function nudgeIfIdle($: EngineInterface): Promise<void> {
   const board = await read($, boardAtom)
   if (signature === '' || signature === board.nudgedFor) return
   await changeBoard($, b => ({ ...b, nudgedFor: signature }))
-  await $.prompt.submit({ text: nudgeText(idleNudgeMinutes, tasks, board.order) })
+  await $.prompt.submit({ text: nudgeText(idleNudgeMinutes, tasks, board.order, board.goals) })
 }
 
 // Registers `/board`, then loads the board and starts the poll, once per load.
@@ -1467,8 +1478,9 @@ export const register: Register = (on, options) => {
   }).catch(() => ({ deny: 'The project board could not search the decisions.' }))
 
   // Claude's add_goal: a goal at the end of the list, marked as Claude's. Only
-  // the person ticks, moves, edits or deletes goals, so it becomes the active
-  // milestone only when the goals before it are done or the person moves it.
+  // the person ticks, moves, edits or deletes goals, so its tasks start only
+  // once it is the primary or the secondary goal: when the goals before it are
+  // done or the person moves it.
   on('tool.run', { tool: ADD_GOAL_TOOL }, async ($, e) => {
     const input = goalInput(e as unknown as Record<string, unknown>)
     if (typeof input === 'string') return { deny: input }
@@ -1569,14 +1581,18 @@ export const register: Register = (on, options) => {
   on('tool.call', { tool: 'TaskUpdate' }, async ($, e, next) => {
     if (isClaudeDelete(e, next.origin.plugin)) return { deny: DELETE_REFUSAL }
     // While a goal is open: an open task keeps its goal tag through a rename,
-    // and the model starts only tasks of the active milestone or [no-goal].
+    // and the model starts only tasks of the primary goal, the secondary goal
+    // or [no-goal]. The start of a secondary task comes back with the
+    // reminder to go back to the primary.
+    let note: string | null = null
     if (next.origin.plugin === 'engine') {
-      const refusal = await goalRefusal($, e as { taskId?: unknown; subject?: unknown; status?: unknown })
-      if (refusal !== null) return { deny: refusal }
+      const verdict = await goalVerdict($, e as { taskId?: unknown; subject?: unknown; status?: unknown })
+      if (verdict.refusal !== null) return { deny: verdict.refusal }
+      note = verdict.note
     }
     const ran = await next(e)
     void refreshAfterTaskTool($)
-    return ran
+    return note === null || ran.deny !== undefined ? ran : { ...ran, context: [...(ran.context ?? []), note] }
   }).catch(($, e, next) => (!next.called && isClaudeDelete(e, next.origin.plugin) ? { deny: DELETE_REFUSAL } : next(e)))
 
   // A main-loop command that merges PRs with `gh pr merge`: the open tasks

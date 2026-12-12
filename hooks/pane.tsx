@@ -17,7 +17,7 @@ import { bugsView, findingEditor, prDetail, prsView } from './pane-work'
 import { toConfirm } from './decisions'
 import { isOpenPr } from './prs'
 import { STATUS_GLYPH, STATUS_LABEL } from './tasks'
-import { activeGoal, countsByTag, summaryLine, tasksOf } from './goals'
+import { countsByTag, goalRole, summaryLine, tasksOf } from './goals'
 
 export type PaneModel = {
   board: BoardFile
@@ -398,17 +398,17 @@ function taskEditor(E: ElementTable, m: PaneModel, act: PaneActions, task: TaskR
 }
 
 // A goal's row: its id (a task names it as `[g2]`), then whether it is the
-// active milestone, how many of its tasks are open, and who added it.
+// primary or the secondary goal, how many of its tasks are open, and who added it.
 function goalRow(E: ElementTable, m: PaneModel, act: PaneActions, goal: Goal) {
   const { Button, Text } = E
-  const isActive = activeGoal(m.board.goals)?.id === goal.id
+  const role = goalRole(m.board.goals, goal.id)
   const open = countsByTag(m.tasks, m.board.goals).get(goal.id)?.open ?? 0
-  const notes = [isActive ? 'active' : '', open > 0 ? `${open} open` : '', goal.by === 'claude' ? 'by Claude' : ''].filter(note => note !== '').join(', ')
+  const notes = [role, open > 0 ? `${open} open` : '', goal.by === 'claude' ? 'by Claude' : ''].filter(note => note !== '').join(', ')
   return (
     <Button key={`goal-${goal.id}`} plain onPress={() => act.openGoal(goal.id)}>
       <Text color={goal.isDone ? 'success' : undefined}>{goal.isDone ? '✓' : '□'}</Text>
       {' '}
-      <Text color={isActive ? 'claude' : undefined} dimColor={!isActive}>
+      <Text color={role === 'primary' ? 'claude' : undefined} dimColor={role === ''}>
         {notes === '' ? goal.id : `${goal.id} (${notes})`}
       </Text>
       {' '}

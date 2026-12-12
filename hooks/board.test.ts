@@ -6,11 +6,15 @@ import {
   DECISIONS_IN_FULL,
   DECISIONS_LISTED,
   definitionText,
+  GOAL_RULES_VERSION,
+  goalsRule,
+  isRuleTellingOld,
   dropSent,
   EMPTY_BOARD,
   hasTracked,
   mergeNote,
-  MILESTONE_RULE,
+  OTHER_WORK_RULE,
+  SECONDARY_RULE,
   moveGoal,
   moveTask,
   nudgeText,
@@ -208,15 +212,24 @@ test('a send with no answer is told for 24 hours, by its first 160 characters', 
   expect(hasTracked({ ...EMPTY_BOARD, messages: [fresh] }, now)).toBe(true)
 })
 
-test('the first goal not done is the active milestone; a board with every goal done or none names no milestone', async () => {
+test('the first goal not done is the primary goal and the next one the secondary; a board with every goal done or none names neither', async () => {
   const goals = [
     { id: 'g1', text: 'S2 from the local file', isDone: true },
     { id: 'g2', text: 'API manager', isDone: false },
     { id: 'g3', text: 'Full-text checks', isDone: false },
   ]
   const text = definitionText({ ...EMPTY_BOARD, goals }, [])
-  expect(text).toContain('- [x] g1: S2 from the local file\n- [ ] g2: API manager\n- [ ] g3: Full-text checks\nActive milestone (the first goal not done): g2: API manager\n')
-  expect(text).toContain(`${MILESTONE_RULE}\n${GOAL_TAG_RULE}\n`)
+  expect(text).toContain(
+    '- [x] g1: S2 from the local file\n- [ ] g2: API manager\n- [ ] g3: Full-text checks\nPrimary goal (the first goal not done): g2: API manager\nSecondary goal (the next goal not done; its tasks while every open task of the primary waits): g3: Full-text checks\n',
+  )
+  expect(text).toContain(`${goalsRule(true)}\n${GOAL_TAG_RULE}\n`)
+  expect(goalsRule(true)).toContain(SECONDARY_RULE)
+  // One open goal: no secondary line, and the rule has no secondary part.
+  const one = definitionText({ ...EMPTY_BOARD, goals: goals.map(g => (g.id === 'g3' ? { ...g, isDone: true } : g)) }, [])
+  expect(one).toContain('Primary goal (the first goal not done): g2: API manager\n')
+  expect(one).not.toContain('Secondary goal')
+  expect(one).toContain(`${goalsRule(false)}\n${GOAL_TAG_RULE}\n`)
+  expect(goalsRule(false)).not.toContain('secondary')
   // No task is open without a tag: no line about them.
   expect(text).not.toContain('no goal tag')
   // The open tasks from before the goals are named, so Claude gives each its tag.
@@ -230,10 +243,11 @@ test('the first goal not done is the active milestone; a board with every goal d
     { id: 'g4', text: 'Books', isDone: false, by: 'claude' },
     { id: 'g5', text: 'Odd', isDone: false },
   ])
-  expect(MILESTONE_RULE).toContain('is not started unless the person tells you to start it')
-  expect(MILESTONE_RULE).toContain('mcp__project-board__note_finding')
-  expect(definitionText({ ...EMPTY_BOARD, goals: goals.map(g => ({ ...g, isDone: true })) }, [])).not.toContain('Active milestone')
-  expect(definitionText({ ...EMPTY_BOARD, name: 'N' }, [])).not.toContain('Active milestone')
+  expect(OTHER_WORK_RULE).toContain('is not started unless the person tells you to start it')
+  expect(OTHER_WORK_RULE).toContain('mcp__project-board__note_finding')
+  expect(SECONDARY_RULE).toContain('go back to the primary goal as soon as one of its tasks can go on')
+  expect(definitionText({ ...EMPTY_BOARD, goals: goals.map(g => ({ ...g, isDone: true })) }, [])).not.toContain('Primary goal')
+  expect(definitionText({ ...EMPTY_BOARD, name: 'N' }, [])).not.toContain('Primary goal')
 })
 
 test('mergeNote lists the open tasks that name a merged PR, else the ones in progress, else nothing', async () => {
@@ -257,6 +271,43 @@ test('mergeNote lists the open tasks that name a merged PR, else the ones in pro
   // Nothing in progress and none named, or nothing merged: no note.
   expect(mergeNote([{ number: 7, title: '' }], [task('1', 'pending', 'Land #6')], [], true)).toBeNull()
   expect(mergeNote([], tasks, [], true)).toBeNull()
+})
+
+test('with a primary and a secondary goal open, the idle nudge names the order; else it says what it said before', async () => {
+  const goals = [
+    { id: 'g1', text: 'Ship stage 1', isDone: false },
+    { id: 'g2', text: 'Ship stage 2', isDone: false },
+  ]
+  const tasks = [{ ...row('1', 'pending'), subject: '[g1] Build' }, { ...row('2', 'pending'), subject: '[g2] Later' }]
+  const two = nudgeText(10, tasks, [], goals)
+  expect(two).toContain('Go on with them now: the tasks of the primary goal g1 first. When every open g1 task waits on the person or on something outside this session (a decision, CI, a review, a deploy, a subagent), work on the tasks of the secondary goal g2, and go back to g1 as soon as one of its tasks can go on.')
+  expect(two).toContain('If every open task waits on the person or on something outside this session, say so in one line and stop.')
+  expect(two).toContain(TASK_RULE)
+  // The primary's tasks come first, then the secondary's, then the rest; each in the person's order.
+  const mixed = [
+    { ...row('1', 'pending'), subject: '[no-goal] Deploy check' },
+    { ...row('2', 'pending'), subject: '[g2] Later' },
+    { ...row('3', 'in_progress'), subject: '[g1] Build' },
+    { ...row('4', 'pending'), subject: '[g1] Test' },
+  ]
+  const listed = (text: string) => text.split('\n').filter(line => line.startsWith('- #')).map(line => line.slice(2, 4))
+  expect(listed(nudgeText(10, mixed, ['1', '2', '4', '3'], goals))).toEqual(['#3', '#4', '#2', '#1'])
+  expect(listed(nudgeText(10, mixed, ['1', '2', '4', '3'], goals.slice(0, 1)))).toEqual(['#3', '#1', '#2', '#4'])
+  const plain = 'Go on with them now. Start subagents in the background'
+  expect(nudgeText(10, tasks, [])).toContain(plain)
+  expect(nudgeText(10, tasks, [], goals.slice(0, 1))).toContain(plain)
+  expect(nudgeText(10, tasks, [], goals.map(g => ({ ...g, isDone: true })))).toContain(plain)
+})
+
+test('a session told goal rules older than these is told again while a goal is open; the board file keeps what it was told', async () => {
+  const goals = [{ id: 'g1', text: 'Ship stage 1', isDone: false }]
+  expect(isRuleTellingOld({ ...EMPTY_BOARD, goals })).toBe(true)
+  expect(isRuleTellingOld({ ...EMPTY_BOARD, goals, rulesTold: 'goals-1' })).toBe(true)
+  expect(isRuleTellingOld({ ...EMPTY_BOARD, goals, rulesTold: GOAL_RULES_VERSION })).toBe(false)
+  expect(isRuleTellingOld({ ...EMPTY_BOARD, goals: goals.map(g => ({ ...g, isDone: true })) })).toBe(false)
+  expect(isRuleTellingOld({ ...EMPTY_BOARD, name: 'N' })).toBe(false)
+  expect(parseBoard(JSON.stringify({ version: 2, sessionId: 's1', rulesTold: GOAL_RULES_VERSION }), 's1')?.rulesTold).toBe(GOAL_RULES_VERSION)
+  expect(parseBoard(JSON.stringify({ version: 2, sessionId: 's1' }), 's1')?.rulesTold).toBe('')
 })
 
 test('the idle nudge and the first note carry the task rule', async () => {

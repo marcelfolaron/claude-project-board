@@ -211,6 +211,10 @@ export type BoardFile = {
   // `{ id, line }` rows; '' when it was told none or the definition that
   // carried them is gone.
   pinsTold: string
+  // The version of the goal rules the last definition carried
+  // (GOAL_RULES_VERSION); '' for one sent before 0.7.0. While a goal is open,
+  // an older one makes the next turn send the definition again.
+  rulesTold: string
   updatedAt: string
 }
 

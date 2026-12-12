@@ -3,7 +3,7 @@ import type { AgentEntry, BoardFile, Decision, Finding, Goal, MessageEntry, Pend
 import { isStanding, toConfirm } from './decisions'
 import type { PinRow } from './project'
 import { waitingOn } from './messages'
-import { GOAL_TAG_RULE, activeGoal, untaggedLine } from './goals'
+import { GOAL_TAG_RULE, primaryGoal, readTag, secondaryGoal, untaggedLine } from './goals'
 
 // What the definition holds back, so that it stays small after each compaction
 // (measured 2026-12-07: a lead session's definition was 115,806 characters, 152
@@ -39,6 +39,7 @@ export const EMPTY_BOARD: BoardFile = {
   isToolsNoteSent: false,
   nudgedFor: '',
   pinsTold: '',
+  rulesTold: '',
   updatedAt: '',
 }
 
@@ -206,6 +207,7 @@ export function parseBoard(text: string, sessionId: string): BoardFile | null {
     isToolsNoteSent: b.isToolsNoteSent === true,
     nudgedFor: str(b.nudgedFor),
     pinsTold: str(b.pinsTold),
+    rulesTold: str(b.rulesTold),
     updatedAt: isString(b.updatedAt) ? b.updatedAt : '',
   }
 }
@@ -329,9 +331,27 @@ const byDecided = (standing: readonly Decision[]): Decision[] =>
 const lastOf = <T>(list: readonly T[], count: number): T[] => list.slice(Math.max(0, list.length - Math.max(0, Math.floor(count))))
 
 // What the board says under the goals: the first goal not done is the one the
-// session works on, and other work waits as a finding.
-export const MILESTONE_RULE =
-  'Work on the active milestone until it is done or the person moves it. Add, split and reorder its tasks as the work needs. Work that does not serve it is not started unless the person tells you to start it: a request from another session, a follow-up to a side question, something you noticed. Answer the question or the message in one reply, note the work with mcp__project-board__note_finding, and go on with the milestone.'
+// session works on; while every open task of it waits, the next goal not done
+// (the secondary); other work waits as a finding.
+export const PRIMARY_RULE =
+  'Work on the primary goal until it is done or the person moves it. Add, split and reorder its tasks as the work needs.'
+export const SECONDARY_RULE =
+  'When every open task of the primary goal waits on the person or on something outside this session (a decision, CI, a review, a deploy, a subagent), work on the tasks of the secondary goal, and go back to the primary goal as soon as one of its tasks can go on.'
+export const OTHER_WORK_RULE =
+  'Other work is not started unless the person tells you to start it: a request from another session, a follow-up to a side question, something you noticed. Answer the question or the message in one reply, note the work with mcp__project-board__note_finding, and go on with the goals.'
+
+// The version of the goal rules the definition states. A session told an older
+// one (0.6.0 told one milestone and no secondary goal) is sent the definition
+// again at its next turn. Change it with every change of those rules.
+export const GOAL_RULES_VERSION = 'goals-2'
+
+// Whether a session was told older goal rules than this board states: only
+// while a goal is open, since only then does the definition carry them.
+export const isRuleTellingOld = (board: BoardFile): boolean => primaryGoal(board.goals) !== undefined && board.rulesTold !== GOAL_RULES_VERSION
+
+// The rule under the goals: the secondary part only while there is a secondary goal.
+export const goalsRule = (hasSecondary: boolean): string =>
+  [PRIMARY_RULE, ...(hasSecondary ? [SECONDARY_RULE] : []), OTHER_WORK_RULE].join(' ')
 
 const decisionLine = (d: Decision): string => {
   const what = d.question !== '' ? `${d.question} → ${d.answer}` : d.answer
@@ -363,9 +383,12 @@ export function definitionText(
   if (board.goals.length > 0) {
     lines.push('Goals:')
     for (const goal of board.goals) lines.push(`- [${goal.isDone ? 'x' : ' '}] ${goal.id}: ${goal.text}`)
-    const active = activeGoal(board.goals)
-    if (active) {
-      lines.push(`Active milestone (the first goal not done): ${active.id}: ${active.text}`, MILESTONE_RULE, GOAL_TAG_RULE)
+    const primary = primaryGoal(board.goals)
+    if (primary) {
+      const secondary = secondaryGoal(board.goals)
+      lines.push(`Primary goal (the first goal not done): ${primary.id}: ${primary.text}`)
+      if (secondary) lines.push(`Secondary goal (the next goal not done; its tasks while every open task of the primary waits): ${secondary.id}: ${secondary.text}`)
+      lines.push(goalsRule(secondary !== undefined), GOAL_TAG_RULE)
       const untagged = untaggedLine(tasks, board.goals)
       if (untagged !== null) lines.push(untagged)
     }
@@ -443,13 +466,29 @@ export const openTasksSignature = (tasks: readonly TaskRow[]): string =>
     .join(',')
 
 // What the board says to a session that has sat idle with open tasks: the
-// board's own prompt, not the person's words.
-export function nudgeText(minutes: number, tasks: readonly TaskRow[], order: readonly string[]): string {
-  const open = displayOrder(tasks, order).filter(t => t.status !== 'completed')
+// board's own prompt, not the person's words. With a primary and a secondary
+// goal open, it lists the primary's open tasks first, then the secondary's,
+// then the rest, and names the order: the primary's, then the secondary's
+// while the primary's wait.
+export function nudgeText(minutes: number, tasks: readonly TaskRow[], order: readonly string[], goals: readonly Goal[] = []): string {
+  const primary = primaryGoal(goals)
+  const secondary = secondaryGoal(goals)
+  const shown = displayOrder(tasks, order).filter(t => t.status !== 'completed')
+  const rank = (t: TaskRow): number => {
+    if (!primary || !secondary) return 0
+    const tag = readTag(t.subject, goals)
+    return tag.kind === 'goal' && tag.id === primary.id ? 0 : tag.kind === 'goal' && tag.id === secondary.id ? 1 : 2
+  }
+  // Each group keeps the person's order (a stable sort).
+  const open = [...shown].sort((a, b) => rank(a) - rank(b))
+  const goOn =
+    primary && secondary
+      ? `Go on with them now: the tasks of the primary goal ${primary.id} first. When every open ${primary.id} task waits on the person or on something outside this session (a decision, CI, a review, a deploy, a subagent), work on the tasks of the secondary goal ${secondary.id}, and go back to ${primary.id} as soon as one of its tasks can go on. Start subagents in the background for work that can run on its own, and keep going here meanwhile. If every open task waits on the person or on something outside this session, say so in one line and stop.`
+      : 'Go on with them now. Start subagents in the background for work that can run on its own, and keep going here meanwhile. Leave a task that waits on the person (a decision, an answer, a deploy) and work on the others. If every open task waits on the person or on something outside this session, say so in one line and stop.'
   return [
     `The project board: this session has been idle for ${minutes} minutes, with no turn and no subagent running, and ${open.length} task${open.length === 1 ? ' is' : 's are'} still open:`,
     ...open.map(t => `- #${t.id} [${t.status === 'in_progress' ? 'in progress' : 'pending'}] ${t.subject}`),
-    'Go on with them now. Start subagents in the background for work that can run on its own, and keep going here meanwhile. Leave a task that waits on the person (a decision, an answer, a deploy) and work on the others. If every open task waits on the person or on something outside this session, say so in one line and stop.',
+    goOn,
     TASK_RULE,
   ].join('\n')
 }
