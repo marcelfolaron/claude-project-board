@@ -6,7 +6,9 @@ import {
   DECISIONS_IN_FULL,
   DECISIONS_LISTED,
   definitionText,
+  GOAL_RULES_VERSION,
   goalsRule,
+  isRuleTellingOld,
   dropSent,
   EMPTY_BOARD,
   hasTracked,
@@ -281,10 +283,31 @@ test('with a primary and a secondary goal open, the idle nudge names the order; 
   expect(two).toContain('Go on with them now: the tasks of the primary goal g1 first. When every open g1 task waits on the person or on something outside this session (a decision, CI, a review, a deploy, a subagent), work on the tasks of the secondary goal g2, and go back to g1 as soon as one of its tasks can go on.')
   expect(two).toContain('If every open task waits on the person or on something outside this session, say so in one line and stop.')
   expect(two).toContain(TASK_RULE)
+  // The primary's tasks come first, then the secondary's, then the rest; each in the person's order.
+  const mixed = [
+    { ...row('1', 'pending'), subject: '[no-goal] Deploy check' },
+    { ...row('2', 'pending'), subject: '[g2] Later' },
+    { ...row('3', 'in_progress'), subject: '[g1] Build' },
+    { ...row('4', 'pending'), subject: '[g1] Test' },
+  ]
+  const listed = (text: string) => text.split('\n').filter(line => line.startsWith('- #')).map(line => line.slice(2, 4))
+  expect(listed(nudgeText(10, mixed, ['1', '2', '4', '3'], goals))).toEqual(['#3', '#4', '#2', '#1'])
+  expect(listed(nudgeText(10, mixed, ['1', '2', '4', '3'], goals.slice(0, 1)))).toEqual(['#3', '#1', '#2', '#4'])
   const plain = 'Go on with them now. Start subagents in the background'
   expect(nudgeText(10, tasks, [])).toContain(plain)
   expect(nudgeText(10, tasks, [], goals.slice(0, 1))).toContain(plain)
   expect(nudgeText(10, tasks, [], goals.map(g => ({ ...g, isDone: true })))).toContain(plain)
+})
+
+test('a session told goal rules older than these is told again while a goal is open; the board file keeps what it was told', async () => {
+  const goals = [{ id: 'g1', text: 'Ship stage 1', isDone: false }]
+  expect(isRuleTellingOld({ ...EMPTY_BOARD, goals })).toBe(true)
+  expect(isRuleTellingOld({ ...EMPTY_BOARD, goals, rulesTold: 'goals-1' })).toBe(true)
+  expect(isRuleTellingOld({ ...EMPTY_BOARD, goals, rulesTold: GOAL_RULES_VERSION })).toBe(false)
+  expect(isRuleTellingOld({ ...EMPTY_BOARD, goals: goals.map(g => ({ ...g, isDone: true })) })).toBe(false)
+  expect(isRuleTellingOld({ ...EMPTY_BOARD, name: 'N' })).toBe(false)
+  expect(parseBoard(JSON.stringify({ version: 2, sessionId: 's1', rulesTold: GOAL_RULES_VERSION }), 's1')?.rulesTold).toBe(GOAL_RULES_VERSION)
+  expect(parseBoard(JSON.stringify({ version: 2, sessionId: 's1' }), 's1')?.rulesTold).toBe('')
 })
 
 test('the idle nudge and the first note carry the task rule', async () => {

@@ -39,6 +39,8 @@ import {
   parseBoard,
   placeInGroup,
   quote,
+  GOAL_RULES_VERSION,
+  isRuleTellingOld,
 } from './board'
 import type { Move } from './board'
 import { agentCall, agentsFromRows, fromLive, isLive, isWorking, lostAgentsText, mergeAgents } from './agents'
@@ -76,7 +78,7 @@ const ADD_GOAL_TOOL = /^mcp__project-board__add_goal$/
 
 // A shape tag changes with every change of the value's form, so a value stored
 // by an earlier load is declined, never read in the new form.
-const boardAtom = atom({ plugin: 'project-board', key: 'board' } as const, EMPTY_BOARD, { shape: 'board-9' })
+const boardAtom = atom({ plugin: 'project-board', key: 'board' } as const, EMPTY_BOARD, { shape: 'board-10' })
 const tasksAtom = atom({ plugin: 'project-board', key: 'tasks' } as const, [] as TaskRow[], { shape: 'tasks-1' })
 const viewAtom = atom({ plugin: 'project-board', key: 'view' } as const, INITIAL_VIEW, { shape: 'view-6' })
 const peersAtom = atom({ plugin: 'project-board', key: 'peers' } as const, [] as Peer[], { shape: 'peers-1' })
@@ -334,7 +336,7 @@ async function sendDefinition($: EngineInterface, board: BoardFile, pins: readon
   }
   const definitionRow = sent.uuid
   const pinsTold = pins === null ? '' : JSON.stringify(pins)
-  await changeBoard($, b => ({ ...b, definitionRow, pinsTold }))
+  await changeBoard($, b => ({ ...b, definitionRow, pinsTold, rulesTold: GOAL_RULES_VERSION }))
   return true
 }
 
@@ -500,7 +502,8 @@ async function syncNow($: EngineInterface, wereRowsDropped: boolean): Promise<vo
   const hasPins = pins !== null && pins.length > 0
   const at = new Date(await $.clock.now()).toISOString()
   const needsDefinition = !isBoardEmpty(board) || hasPins || parsePinsTold(board.pinsTold).length > 0 || (hasTracked(board, at) && (wereRowsDropped || board.definitionRow !== null))
-  if (needsDefinition && !(await definitionIsLive($, board))) {
+  // A session told the rules of an earlier version is told these at once, not after its next compaction.
+  if (needsDefinition && (isRuleTellingOld(board) || !(await definitionIsLive($, board)))) {
     await sendDefinition($, board, pins)
     return
   }

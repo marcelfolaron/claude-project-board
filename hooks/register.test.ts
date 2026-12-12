@@ -1,6 +1,8 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On, SessionMessage } from 'claude-code'
 
+import { GOAL_RULES_VERSION } from './board'
+
 const CONFIG = '/cfg'
 const SID = 's1'
 const BOARD_FILE = `${CONFIG}/plugins/data/project-board/${SID}.json`
@@ -388,6 +390,33 @@ test('a turn sends the definition when no row carries it, and never twice', asyn
   box.dropped.add(String(box.definitionRows()[1]?.uuid))
   await $.turn.start({ text: 'sub', turnId: 't4', agentId: 'a1' })
   expect(box.rows()).toHaveLength(2)
+})
+
+test('a session told the goal rules of an earlier version is sent the definition again at its next turn, once', async ($, on) => {
+  const goals = [
+    { id: 'g1', text: 'Ship stage 1', isDone: false },
+    { id: 'g2', text: 'Ship stage 2', isDone: false },
+  ]
+  // 0.6.0 sent the definition in row r0, which is still in the conversation, and recorded no rules version.
+  const box = engine(on, TASK_LIST, JSON.stringify(board({ version: 2, name: 'Board mod', goals, definitionRow: 'r0', isToolsNoteSent: true })))
+  box.convo.push(peerRow('r0', 'docs', 'The old definition'))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: false })
+  await $.turn.start({ text: 'hi', turnId: 't1' })
+  expect(box.definitionRows()).toHaveLength(1)
+  expect(String((box.definitionRows()[0]?.message.content[0] as { text?: string }).text)).toContain('Secondary goal (the next goal not done')
+  expect(box.storedBoard()?.rulesTold).toBe(GOAL_RULES_VERSION)
+  expect(box.storedBoard()?.definitionRow).toBe(box.definitionRows()[0]?.uuid)
+  await $.turn.start({ text: 'again', turnId: 't2' })
+  expect(box.definitionRows()).toHaveLength(1)
+})
+
+test('a session told these goal rules, its definition still in the conversation, is sent nothing', async ($, on) => {
+  const goals = [{ id: 'g1', text: 'Ship stage 1', isDone: false }]
+  const box = engine(on, TASK_LIST, JSON.stringify(board({ version: 2, name: 'Board mod', goals, definitionRow: 'r0', isToolsNoteSent: true, rulesTold: GOAL_RULES_VERSION })))
+  box.convo.push(peerRow('r0', 'docs', 'The definition'))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: false })
+  await $.turn.start({ text: 'hi', turnId: 't1' })
+  expect(box.definitionRows()).toHaveLength(0)
 })
 
 test('the project tab saves the name, renames the session and keeps goals', async ($, on) => {

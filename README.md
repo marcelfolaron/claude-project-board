@@ -214,7 +214,9 @@ command's result, and the delete refusal as the tool's error.
 - **The definition:** the name, background, goals, plan file and task order you set, your standing decisions,
   and, under a separate label, what the board tracked from the conversation (whom the session waits
   on, open findings, open or unconfirmed decisions). It is sent at the first turn after you set
-  something on the Project tab, and again at the next turn when a compaction removed it.
+  something on the Project tab, and again at the next turn when a compaction removed it. While a goal
+  is open, it is also sent again once when the goal rules changed since it was last sent (0.7.0
+  changed them), so a session that reloads the board is told the new rules at its next turn.
   It is kept small, because it is sent again after every compaction:
   - **Decisions:** the `decisions_in_full` decisions you decided last go in full. The 40 decided
     before them go as one line each (its id, its date and the first 100 characters of its
