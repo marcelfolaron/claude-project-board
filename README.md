@@ -70,16 +70,16 @@ copy: a change there reaches a session at its next `/reload-plugins` or start, w
   `TaskUpdate` to `deleted` (main conversation or subagent) is refused before it runs, with the
   instruction to mark the task completed when its work is done and to keep it open when work is left.
   While a goal is open, each task names its goal at the start of its title (`[g2] Build the gate`,
-  or `[no-goal]`): see Goal tags. The line under "Add" counts the open tasks of the active
-  milestone, of other goals, under `[no-goal]` and with no tag. A task you add here with no tag
-  gets the active milestone's.
+  or `[no-goal]`): see Goal tags. The line under "Add" counts the open tasks of the primary goal,
+  of the secondary goal, of other goals, under `[no-goal]` and with no tag. A task you add here with
+  no tag gets the primary goal's.
 - **Project.** Name, background and goals of the session, and its plan. When you save the name, the
   board also renames the session (`/rename`). The plan shows under the goals as markdown: the file
   Claude wrote in plan mode, found by itself, or a markdown file you link. "Edit" opens it in a
   field; "save" writes the file, unless it changed on disk since you opened it (then nothing is
   written and your text stays in the field).
-  Each goal's row shows its id, whether it is the active milestone, how many of its tasks are open,
-  and "by Claude" for a goal Claude added. A goal's page lists the tasks filed under it.
+  Each goal's row shows its id, whether it is the primary or the secondary goal, how many of its
+  tasks are open, and "by Claude" for a goal Claude added. A goal's page lists the tasks filed under it.
 
   ![The Project tab: name, background and goals](docs/screenshots/project.png)
 
@@ -140,7 +140,9 @@ running, or held on its own background work; a teammate parked between turns doe
 tasks are still open, the board sends it one prompt: the open tasks, and
 to go on with them, starting background agents for work that can run on its own. A task that waits
 on you is left; if every open task waits on you or on something outside the session, Claude says so
-and stops. The board nudges once for each set of open tasks: a session that stays blocked is not
+and stops. With a primary and a secondary goal open (see Goal tags), the prompt names the order:
+the primary goal's tasks first, the secondary goal's while every open primary task waits, and back
+to the primary as soon as one of its tasks can go on. The board nudges once for each set of open tasks: a session that stays blocked is not
 asked again until a task changes. The prompt is the board's, not your words.
 
 **After a restart.** A quota switch, or any restart, ends the subagents the process ran. At the new
@@ -175,6 +177,12 @@ No note comes for a PR merged before the command (a command that only quotes `gh
 While at least one goal is open, every task belongs to a goal, and the board holds Claude to it. A
 task names its goal at the start of its title: `[g2] Build the gate`. The ids are on the Project tab.
 
+- **Primary and secondary goal:** the first goal not done is the primary goal, and the next goal not
+  done is the secondary goal. Claude works on the primary. When every open task of the primary waits
+  on you or on something outside the session (a decision, CI, a review, a deploy, a subagent), it
+  works on the secondary's tasks, and goes back to the primary as soon as one of its tasks can go on.
+  Order the goals on the Project tab to choose both. With one goal open there is no secondary.
+
 - **New tasks:** Claude's `TaskCreate` (main conversation or subagent) with no tag, with a tag that
   is no goal of the board, or under a goal that is done is refused before it runs. The refusal lists
   the open goals and tells Claude to pick the tag itself, not to ask you.
@@ -182,15 +190,17 @@ task names its goal at the start of its title: `[g2] Build the gate`. The ids ar
   upkeep the session owes (a timed check, a deploy check, a review another session asked for). It is
   not for work Claude noticed; that is a finding.
 - **Starting a task:** Claude's `TaskUpdate` to in progress is refused unless the task is under the
-  active milestone or `[no-goal]`. A task of a later goal waits until you tick the goals before it
-  or move its goal up. A task with no tag (one from before the goals) must get its tag first; the
+  primary goal, the secondary goal or `[no-goal]`. The start of a secondary task comes back with a
+  one-line reminder to go back to the primary as soon as one of its tasks can go on. A task of a
+  later goal waits until you tick the goals before it or move its goal up to one of the first two
+  open goals. A task with no tag (one from before the goals) must get its tag first; the
   definition lists those tasks.
 - **Renaming:** Claude cannot rename an open task to a title with no tag.
 - **Always allowed:** marking any task completed, and everything you do in the pane. A task you add
-  in the pane with no tag gets the active milestone's; a finding you make a task gets `[no-goal]`.
+  in the pane with no tag gets the primary goal's; a finding you make a task gets `[no-goal]`.
 - **Goals from Claude:** with its `add_goal` tool Claude adds a goal at the end of the list, marked
-  "by Claude". It cannot tick, move, edit or delete a goal, so a goal it adds becomes the active
-  milestone only when the goals before it are done or you move it up.
+  "by Claude". It cannot tick, move, edit or delete a goal, so the tasks of a goal it adds start only
+  once it is the primary or the secondary goal: when the goals before it are done or you move it up.
 - **Off:** with no goal, or every goal ticked, nothing is refused.
 
 The board checks the tag, not the fit: see Known limits.
@@ -215,11 +225,13 @@ command's result, and the delete refusal as the tool's error.
     Pinned project decisions always go in full: pin what every later turn must hold.
   - **Waiting on a reply:** a send with no answer is told for 24 hours, by its first 160 characters.
     The Messages tab keeps it until you stop waiting.
-  - **Active milestone:** the first goal not done. Claude is told to work on it until it is done or
-    you move it, to add, split and reorder its tasks as the work needs, and not to start other work
-    unless you tell it to (a request from another session, a follow-up to a side question,
-    something it noticed): it answers in one reply, notes the work as a finding and goes on. Order
-    the goals on the Project tab to set which one is active. The board cannot hold back a message
+  - **Primary and secondary goal:** the first goal not done, and the next one. Claude is told to
+    work on the primary until it is done or you move it, to add, split and reorder its tasks as the
+    work needs, to work on the secondary's tasks while every open task of the primary waits and to
+    go back to the primary as soon as one can go on, and not to start other work unless you tell it
+    to (a request from another session, a follow-up to a side question, something it noticed): it
+    answers in one reply, notes the work as a finding and goes on. Order the goals on the Project
+    tab to choose the two. The board cannot hold back a message
     from another session (no hook of it sits on a delivery), so this is a rule Claude is given, not
     a gate. The goals go with their ids, and with the rule of the goal tags and the open tasks
     that carry no tag yet (see Goal tags): that part the board does hold Claude to.
@@ -288,7 +300,8 @@ Fixed values in the code (`hooks/register.tsx`, `hooks/messages.ts`); change the
   in the middle of a long turn, Claude does not have the definition again until the next turn starts.
 - The engine's own short task list above the prompt does not change; the pane is a second view.
 - Goal tags: the board checks that a task carries a tag, not that the task serves the goal it
-  names. Work Claude does without making a task is not held. `[no-goal]` tasks start freely, so
+  names. It lets Claude start a secondary task at any time: whether every open primary task waits is
+  Claude's judgment, which the board does not check. Work Claude does without making a task is not held. `[no-goal]` tasks start freely, so
   the count of them on the Tasks tab is where side work shows.
 - A merge that a script file runs (`bash merge.sh`), one named by a variable for a PR the board
   does not track, and one run in the background (the command returns before it lands) get no merge
