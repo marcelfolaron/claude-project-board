@@ -1,6 +1,6 @@
 {
   "name": "project-board",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "A sidebar pane for the session: every task (edit, reorder, add, delete), a project definition Claude reads again after each compaction, messages with other sessions, the session's PRs, findings for later, and its decision log",
   "author": {
     "name": "Marcel Folaron"
@@ -26,6 +26,12 @@
       "description": "When the session has been idle this long (since its last turn ended, or since it started or resumed), no subagent is at work and tasks are still open, the board tells it to go on with them, once for each set of open tasks. 0 turns it off.",
       "default": 10,
       "min": 0
+    },
+    "coordinator_changes": {
+      "type": "boolean",
+      "title": "Let the board CLI change this board",
+      "description": "On: a coordinator outside the sessions (cli/board) may add, edit, move, tick and delete goals, add, edit, delete and move tasks, and send instructions, on every session's board. Each change is told to Claude as the coordinator's, never as yours. Off: the board refuses such requests. Reading boards with the CLI works either way.",
+      "default": false
     },
     "decisions_in_full": {
       "type": "number",

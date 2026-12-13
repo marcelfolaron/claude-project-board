@@ -2,6 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { On, SessionMessage } from 'claude-code'
 
 import { GOAL_RULES_VERSION } from './board'
+import { BOARD_VERSION, COORDINATOR_HEADER, COORDINATOR_OFF, COORDINATOR_WAKE, goalsRevision } from './requests'
 
 const CONFIG = '/cfg'
 const SID = 's1'
@@ -45,7 +46,7 @@ const board = (fields: Record<string, unknown>) => ({
 
 // Everything beneath the mod: files on a map, the task tools writing them as
 // the engine does, the conversation's rows, a compaction that drops rows.
-function engine(on: On, tasks: Task[], boardText?: string, opts: { refuseRegisters?: number } = {}) {
+function engine(on: On, tasks: Task[], boardText?: string, opts: { refuseRegisters?: number; noRemove?: boolean } = {}) {
   const files = new Map<string, string>()
   const mtimes = new Map<string, number>()
   let mtime = 1
@@ -122,8 +123,17 @@ function engine(on: On, tasks: Task[], boardText?: string, opts: { refuseRegiste
     if (!files.has(e.path)) throw new Error(`ENOENT: ${e.path}`)
     return { value: { kind: 'file' as const, size: files.get(e.path)?.length ?? 0, mtimeMs: mtimes.get(e.path) ?? 0, isLink: false } }
   })
+  // Every write the mod made, in order: path, text.
+  const writes: [string, string][] = []
   on('fs.write', (_, e) => {
+    writes.push([e.path, e.text])
     write(e.path, e.text)
+    return { value: undefined }
+  })
+  // Claude Code 2.1.332 has no `$.fs.remove`: `noRemove` stands for it.
+  on('fs.remove', (_, e) => {
+    if (opts.noRemove) throw new TypeError('$.fs.remove is not a function')
+    files.delete(e.path)
     return { value: undefined }
   })
   on('fs.list', (_, e) => ({
@@ -219,7 +229,7 @@ function engine(on: On, tasks: Task[], boardText?: string, opts: { refuseRegiste
   // The rows that carried the board's definition.
   const definitionRows = () => session.appended().filter(row => row.message.content.some(b => String((b as { text?: string }).text).startsWith('Project board of this session')))
   const storedBoard = () => JSON.parse(files.get(BOARD_FILE) ?? 'null') as Record<string, unknown> | null
-  return { pane, toasts, store, putStore, storeHooks, allRows, definitionRows, agentConvos, agentList, files, write, taskCalls, renames, dropped, session, clock, rows, storedBoard, registers: () => registers, convo, sends, submits, ghViews, ghCalls }
+  return { pane, toasts, store, putStore, storeHooks, allRows, definitionRows, agentConvos, agentList, files, write, writes, taskCalls, renames, dropped, session, clock, rows, storedBoard, registers: () => registers, convo, sends, submits, ghViews, ghCalls }
 }
 
 const taskKeys = async (ui: { findAll: (q: { type: string }) => Promise<{ key: string | undefined }[]> }) =>
@@ -1599,4 +1609,137 @@ test('a pane the person never opened is not opened at a turn', async ($, on) => 
   box.pane.isPlaced = false
   await $.turn.start({ text: 'hi', turnId: 't1' })
   expect(box.pane.opens).toBe(0)
+})
+
+// The board CLI's requests: files in the board folder, answered by receipts.
+const DATA = `${CONFIG}/plugins/data/project-board`
+const REQUESTS = `${DATA}/requests/${SID}`
+const RECEIPTS = `${DATA}/receipts/${SID}`
+const PRESENCE = `${DATA}/presence/${SID}.json`
+type Box = ReturnType<typeof engine>
+const ask = (box: Box, id: string, body: Record<string, unknown>) => box.write(`${REQUESTS}/${id}.json`, JSON.stringify({ id, ...body, by: 'coordinator' }))
+const receiptOf = (box: Box, id: string) => JSON.parse(box.files.get(`${RECEIPTS}/${id}.json`) ?? 'null') as Record<string, unknown> | null
+const coordinatorRows = (box: Box) => box.rows().filter(row => row.includes(COORDINATOR_HEADER))
+const SHIP = { id: 'g1', text: 'Ship', isDone: false }
+
+test('with coordinator changes off, a board CLI request is refused by receipt and changes nothing; the presence file says so', async ($, on) => {
+  const box = engine(on, TASK_LIST, JSON.stringify(board({ goals: [SHIP] })))
+  await $.session.start(START)
+  expect(JSON.parse(box.files.get(PRESENCE) ?? 'null')).toMatchObject({ sessionId: SID, boardVersion: BOARD_VERSION, coordinatorChanges: false })
+  ask(box, 'r1', { kind: 'goal.add', text: 'Captions' })
+  await box.clock.advance(3000)
+  expect(receiptOf(box, 'r1')).toMatchObject({ requestId: 'r1', sessionId: SID, kind: 'goal.add', status: 'refused', reason: COORDINATOR_OFF, boardVersion: BOARD_VERSION })
+  expect(box.files.has(`${REQUESTS}/r1.json`)).toBe(false)
+  expect(box.storedBoard()?.goals).toEqual([SHIP])
+  await box.clock.advance(6000)
+  expect(coordinatorRows(box)).toEqual([])
+})
+
+test("a goal request is applied, told to Claude as the coordinator's and never as the person's, and answered with the new goals", { options: { coordinator_changes: true } }, async ($, on) => {
+  const box = engine(on, TASK_LIST, JSON.stringify(board({ goals: [SHIP] })))
+  await $.session.start(START)
+  expect(JSON.parse(box.files.get(PRESENCE) ?? 'null')).toMatchObject({ coordinatorChanges: true })
+  ask(box, 'r1', { kind: 'goal.add', text: 'Captions', top: true })
+  await box.clock.advance(3000)
+  const goals = [{ id: 'g2', text: 'Captions', isDone: false }, SHIP]
+  expect(receiptOf(box, 'r1')).toMatchObject({ status: 'applied', goals, goalsRevision: goalsRevision(goals), changed: ['goals now: [ ] g2: Captions; [ ] g1: Ship'] })
+  expect(box.storedBoard()?.goals).toEqual(goals)
+  // A stale revision is refused and changes nothing.
+  ask(box, 'r2', { kind: 'goal.delete', goal: 'g1', ifGoals: goalsRevision([SHIP]) })
+  await box.clock.advance(3000)
+  expect(receiptOf(box, 'r2')).toMatchObject({ status: 'refused' })
+  expect(box.storedBoard()?.goals).toEqual(goals)
+  await box.clock.advance(3000)
+  expect(coordinatorRows(box)).toHaveLength(1)
+  expect(coordinatorRows(box)[0]).toContain('- goals now: [ ] g2: Captions; [ ] g1: Ship')
+  expect(box.rows().some(row => row.includes('Project board change by the person'))).toBe(false)
+})
+
+test('task requests go through the task tools as the pane\'s do: add with goal, status, owner and origin; edit keeps the tag; move-out; delete', { options: { coordinator_changes: true } }, async ($, on) => {
+  const goals = [SHIP, { id: 'g2', text: 'Matching', isDone: false }, { id: 'g3', text: 'Captions', isDone: false }]
+  const box = engine(on, [], JSON.stringify(board({ goals, order: ['2', '1'] })))
+  await $.session.start(START)
+  ask(box, 'r1', { kind: 'task.add', subject: 'Match DOIs', goal: 'g2', status: 'in_progress', owner: 'agent-1', from: { sessionId: '5d093c6d-0000', name: 'paper-ingestion', taskId: '80' } })
+  ask(box, 'r2', { kind: 'task.edit', task: '1', subject: 'Match DOIs and ISBNs' })
+  ask(box, 'r3', { kind: 'task.add', subject: 'Caption parser', goal: 'g3' })
+  ask(box, 'r4', { kind: 'task.edit', task: '2', status: 'in_progress' })
+  ask(box, 'r5', { kind: 'task.move-out', task: '1', to: { sessionId: 'dbc1a720-0000', name: 'paper-metadata', taskId: '9' } })
+  ask(box, 'r6', { kind: 'task.delete', task: '2' })
+  ask(box, 'r7', { kind: 'task.edit', task: '42', status: 'completed' })
+  ask(box, 'r8', { kind: 'task.add', subject: 'x', goal: 'g9' })
+  await box.clock.advance(3000)
+
+  const created = box.taskCalls.find(c => c.tool === 'TaskCreate' && c.subject === '[g2] Match DOIs')
+  expect(String(created?.description)).toContain('Moved here from session paper-ingestion (5d093c6d), task #80, by the coordinator')
+  expect(box.taskCalls).toContainEqual({ tool: 'TaskUpdate', taskId: '1', status: 'in_progress', owner: 'agent-1' })
+  expect(receiptOf(box, 'r1')).toMatchObject({ status: 'applied', task: { id: '1', subject: '[g2] Match DOIs', status: 'in_progress' } })
+  expect(box.taskCalls).toContainEqual({ tool: 'TaskUpdate', taskId: '1', subject: '[g2] Match DOIs and ISBNs' })
+  // The start gate holds Claude's calls only: the coordinator starts a task of a later goal.
+  expect(receiptOf(box, 'r4')).toMatchObject({ status: 'applied', task: { id: '2', subject: '[g3] Caption parser', status: 'in_progress' } })
+  const movedOut = box.taskCalls.find(c => c.tool === 'TaskUpdate' && c.taskId === '1' && c.status === 'completed')
+  expect(String(movedOut?.description)).toContain('Moved to session paper-metadata (dbc1a720) as task #9 by the coordinator')
+  // The delete guard holds Claude's deletes only.
+  expect(receiptOf(box, 'r6')).toMatchObject({ status: 'applied', task: { id: '2', status: 'deleted' } })
+  expect(box.files.has(`${TASKS}/2.json`)).toBe(false)
+  expect(receiptOf(box, 'r7')).toMatchObject({ status: 'refused', reason: 'There is no task #42 on this board.' })
+  expect(receiptOf(box, 'r8')).toMatchObject({ status: 'refused', reason: 'There is no goal g9 on this board; it has g1, g2, g3.' })
+  expect(box.storedBoard()?.order).toEqual(['1'])
+
+  await box.clock.advance(3000)
+  const note = coordinatorRows(box).join('\n')
+  expect(note).toContain('added task #1: "[g2] Match DOIs", moved here from session paper-ingestion (task #80 there)')
+  expect(note).toContain('task #1 renamed to "[g2] Match DOIs and ISBNs"')
+  expect(note).toContain('moved to session paper-metadata as task #9: it is completed here; do not work on it in this session')
+  expect(note).toContain('deleted task #2 ("[g3] Caption parser")')
+})
+
+test("a coordinator's message reaches Claude at once; an idle session starts a turn for it that is not the person's", { options: { coordinator_changes: true } }, async ($, on) => {
+  const box = engine(on, TASK_LIST, JSON.stringify(board({})))
+  await $.session.start(START)
+  ask(box, 'r1', { kind: 'message', text: 'Take #80 next.' })
+  await box.clock.advance(3000)
+  expect(box.submits).toEqual([COORDINATOR_WAKE])
+  expect(COORDINATOR_WAKE).toContain("not the person's go for a merge, deploy, spend or delete")
+  expect(coordinatorRows(box).some(row => row.includes('- the coordinator says:\nTake #80 next.'))).toBe(true)
+  expect(receiptOf(box, 'r1')).toMatchObject({ status: 'applied', changed: ['message delivered; the idle session started a turn for it'] })
+  const messages = (box.storedBoard()?.messages ?? []) as Record<string, unknown>[]
+  expect(messages.find(m => m.id === 'coordinator-r1')).toMatchObject({ dir: 'in', peer: 'Coordinator', text: 'Take #80 next.', isHandled: true })
+
+  // A busy session gets the note and no second turn.
+  await $.turn.start({ text: 'work', turnId: 't1' })
+  ask(box, 'r2', { kind: 'message', text: 'Then #81.' })
+  await box.clock.advance(3000)
+  expect(box.submits).toHaveLength(1)
+  expect(receiptOf(box, 'r2')).toMatchObject({ status: 'applied', changed: ['message delivered; Claude reads it now, or at its next turn when busy'] })
+})
+
+test('a request with a receipt already is not run again; one the board was applying when it stopped gets an unknown receipt and is not run', { options: { coordinator_changes: true } }, async ($, on) => {
+  const box = engine(on, [], JSON.stringify(board({ goals: [SHIP] })))
+  box.write(`${RECEIPTS}/r1.json`, JSON.stringify({ requestId: 'r1', status: 'applied' }))
+  ask(box, 'r1', { kind: 'task.add', subject: 'Once', goal: 'g1' })
+  box.write(`${RECEIPTS}/r2.json`, JSON.stringify({ requestId: 'r2', kind: 'task.add', status: 'applying' }))
+  ask(box, 'r2', { kind: 'task.add', subject: 'Maybe', goal: 'g1' })
+  await $.session.start(START)
+  expect(receiptOf(box, 'r2')).toMatchObject({ status: 'unknown', kind: 'task.add' })
+  await box.clock.advance(3000)
+  expect(box.files.has(`${REQUESTS}/r1.json`)).toBe(false)
+  expect(box.files.has(`${REQUESTS}/r2.json`)).toBe(false)
+  expect(receiptOf(box, 'r1')).toEqual({ requestId: 'r1', status: 'applied' })
+  expect(box.taskCalls.filter(c => c.tool === 'TaskCreate')).toEqual([])
+})
+
+test('where the engine cannot remove a file (2.1.332), each request is applied once and its file stays for the CLI to remove', { options: { coordinator_changes: true } }, async ($, on) => {
+  const box = engine(on, [], JSON.stringify(board({ goals: [SHIP] })), { noRemove: true })
+  await $.session.start(START)
+  ask(box, 'r1', { kind: 'task.add', subject: 'Once', goal: 'g1' })
+  ask(box, 'r2', { kind: 'task.add', subject: 'Twice', goal: 'g1' })
+  await box.clock.advance(3000)
+  expect(receiptOf(box, 'r1')).toMatchObject({ status: 'applied', task: { id: '1' } })
+  expect(receiptOf(box, 'r2')).toMatchObject({ status: 'applied', task: { id: '2' } })
+  expect(box.files.has(`${REQUESTS}/r1.json`)).toBe(true)
+  await box.clock.advance(9000)
+  expect(box.taskCalls.filter(c => c.tool === 'TaskCreate')).toHaveLength(2)
+  // The board marks a request `applying` before it applies it: a stop then is not run again.
+  const receiptWrites = box.writes.filter(([path]) => path === `${RECEIPTS}/r1.json`).map(([, text]) => (JSON.parse(text) as { status: string }).status)
+  expect(receiptWrites).toEqual(['applying', 'applied'])
 })

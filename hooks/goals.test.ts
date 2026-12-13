@@ -96,12 +96,12 @@ test('Claude starts only a task of the primary goal, the secondary goal or [no-g
   expect(start('4')).toBeNull()
   expect(start('5')).toBeNull()
   expect(start('8')).toContain('did not start task #8: it is filed under g4, and the board starts tasks of the primary goal g2 (API manager) and, while every open g2 task waits, of the secondary goal g3 (Full-text checks).')
-  expect(start('8')).toContain('Only the person moves goals')
+  expect(start('8')).toContain('Claude does not move goals: the person does')
   expect(start('8')).toContain('If this task serves g2 or g3, change its tag')
   expect(start('8')).toContain('moving g4 up to one of the first two open goals starts it')
   // With one open goal there is no secondary: a task of a done goal names only the primary.
   const one = GOALS.map(g => (g.id === 'g2' ? g : { ...g, isDone: true }))
-  expect(updateRefusal(one, TASKS, { taskId: '4', status: 'in_progress' })).toContain('it is filed under g3, and the board starts tasks of the primary goal g2 (API manager). Only the person')
+  expect(updateRefusal(one, TASKS, { taskId: '4', status: 'in_progress' })).toContain('it is filed under g3, and the board starts tasks of the primary goal g2 (API manager). Claude does not move goals: the person does')
   expect(updateRefusal(one, TASKS, { taskId: '4', status: 'in_progress' })).toContain('If this task serves g2, change its tag')
   expect(start('6')).toContain('did not start task #6: its subject names no goal. Give it its tag first (TaskUpdate, subject), then start it.')
   // One call that gives the tag and starts it; a task that runs already is not held.
@@ -190,5 +190,5 @@ test("Claude's add_goal takes words, not a goal the board holds; its answer says
   expect(addGoalResult(second, 'g2')).toContain('It is the secondary goal: work on its tasks while every open task of the primary goal g1 waits.')
   expect(ADD_GOAL_SPEC.name).toBe('add_goal')
   expect(ADD_GOAL_SPEC.description).toContain('The first goal not done is the primary goal and the next one the secondary goal')
-  expect(ADD_GOAL_SPEC.description).toContain('Only the person ticks, reorders, edits and deletes goals')
+  expect(ADD_GOAL_SPEC.description).toContain('Only the person, and a coordinator agent the person lets manage the boards, ticks, reorders, edits and deletes goals')
 })

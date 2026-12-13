@@ -4,6 +4,7 @@ import { isStanding, toConfirm } from './decisions'
 import type { PinRow } from './project'
 import { waitingOn } from './messages'
 import { GOAL_TAG_RULE, primaryGoal, readTag, secondaryGoal, untaggedLine } from './goals'
+import { COORDINATOR_HEADER } from './requests'
 
 // What the definition holds back, so that it stays small after each compaction
 // (measured 2026-12-07: a lead session's definition was 115,806 characters, 152
@@ -334,7 +335,7 @@ const lastOf = <T>(list: readonly T[], count: number): T[] => list.slice(Math.ma
 // session works on; while every open task of it waits, the next goal not done
 // (the secondary); other work waits as a finding.
 export const PRIMARY_RULE =
-  'Work on the primary goal until it is done or the person moves it. Add, split and reorder its tasks as the work needs.'
+  'Work on the primary goal until it is done or it is moved. Add, split and reorder its tasks as the work needs.'
 export const SECONDARY_RULE =
   'When every open task of the primary goal waits on the person or on something outside this session (a decision, CI, a review, a deploy, a subagent), work on the tasks of the secondary goal, and go back to the primary goal as soon as one of its tasks can go on.'
 export const OTHER_WORK_RULE =
@@ -343,7 +344,7 @@ export const OTHER_WORK_RULE =
 // The version of the goal rules the definition states. A session told an older
 // one (0.6.0 told one milestone and no secondary goal) is sent the definition
 // again at its next turn. Change it with every change of those rules.
-export const GOAL_RULES_VERSION = 'goals-2'
+export const GOAL_RULES_VERSION = 'goals-3'
 
 // Whether a session was told older goal rules than this board states: only
 // while a goal is open, since only then does the definition carry them.
@@ -494,7 +495,12 @@ export function nudgeText(minutes: number, tasks: readonly TaskRow[], order: rea
 }
 
 export function deltaText(changes: readonly PendingChange[]): string {
-  return ['Project board change by the person, in the project-board pane:', ...changes.map(c => `- ${c.text}`)].join('\n')
+  const person = changes.filter(c => c.by !== 'coordinator')
+  const coordinator = changes.filter(c => c.by === 'coordinator')
+  return [
+    ...(person.length > 0 ? ['Project board change by the person, in the project-board pane:', ...person.map(c => `- ${c.text}`)] : []),
+    ...(coordinator.length > 0 ? [COORDINATOR_HEADER, ...coordinator.map(c => `- ${c.text}`)] : []),
+  ].join('\n')
 }
 
 // Adds a change; one with the same key replaces the earlier one in its place.
