@@ -1,0 +1,16 @@
+#!/usr/bin/env node
+// The board CLI's entry; the commands are in main.mjs. It runs the board's own
+// TypeScript (hooks/*.ts) with Node's type stripping, so it needs Node 22.18 or
+// later; the resolve hook lets those files import each other without ".ts".
+import { register } from 'node:module'
+
+if (!process.features?.typescript) {
+  process.stdout.write(`${JSON.stringify({ ok: false, error: `The board CLI needs Node 22.18 or later (type stripping); this is Node ${process.versions.node}.` })}\n`)
+  process.exit(1)
+}
+register('./ts-resolve.mjs', import.meta.url)
+const { runBoard } = await import('./main.mjs')
+const { code, value } = runBoard(process.argv.slice(2), process.env)
+// exitCode, not exit(): exit() can cut off a long answer on a pipe.
+process.stdout.write(`${JSON.stringify(value, null, 2)}\n`)
+process.exitCode = code
