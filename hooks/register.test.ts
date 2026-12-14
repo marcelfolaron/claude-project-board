@@ -1492,6 +1492,11 @@ test('with the timings option on, the board writes its sums once a minute: label
   expect(file.ops['note.tools']?.n).toBe(1)
   for (const label of ['turn.start', 'scan', 'sync', 'board.write', 'requests.poll', 'tasks.poll']) expect(file.ops[label]?.n ?? 0).toBeGreaterThan(0)
   expect(file.ops['board.write']?.maxSize).toBeGreaterThan(0)
+  // The timer runs: a turn's start took some time, and the total is at least the longest.
+  expect(file.ops['turn.start']?.ms ?? 0).toBeGreaterThan(0)
+  expect(file.ops['turn.start']?.ms ?? 0).toBeGreaterThanOrEqual((file.ops['turn.start'] as unknown as { maxMs: number }).maxMs)
+  // The window starts with the board, by the engine's clock: one minute before this write.
+  expect(Date.parse((file as unknown as { at: string }).at) - Date.parse((file as unknown as { since: string }).since)).toBe(60_000)
   // Counts, times and sizes only: nothing of the board's or the conversation's text.
   for (const secret of ['Private name', 'Secret plan', 'Hidden answer', 'hi']) expect(text.includes(secret)).toBe(false)
   expect(Object.keys(file).sort()).toEqual(['at', 'boardVersion', 'ops', 'sessionId', 'since'])

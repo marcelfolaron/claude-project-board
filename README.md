@@ -406,7 +406,7 @@ Fixed values in the code (`hooks/register.tsx`, `hooks/messages.ts`); change the
 | Message text kept | the first 500 characters; the whole message stays in the conversation |
 | PR status read | every 3 min while the PRs tab shows, when the tab opens, and on Refresh; merged and closed PRs are not read again |
 | Decision log | one per session; the log is the record; the decided list is paged to what fits the pane |
-| Size of the definition | about 7,000 characters (decision d34, 2026-12-14); what must hold is told past it |
+| Size of the definition | about 7,000 characters (the 0.11.0 target of 1,500 to 2,000 tokens); what must hold is told past it |
 | Decisions always told | the 3 decided last (option `decisions_in_full`), in full while they fit |
 | A decision in short | the first 100 characters of its question, 120 of its answer, 160 of your words |
 | A question to you, in the definition | the first 200 characters, with all its options |

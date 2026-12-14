@@ -1753,6 +1753,8 @@ async function startBoard($: EngineInterface): Promise<boolean> {
   }
   if (isBoardStarted) return true
   isBoardStarted = true
+  // The window of the sums starts with the board, by the engine's clock as every other time here.
+  if (timingsOn && timingsSince === '') timingsSince = new Date(await $.clock.now()).toISOString()
   try {
     await loadBoard($)
     await refreshTasks($, true)
@@ -1816,7 +1818,6 @@ export const register: Register = (on, options) => {
   decisionsInFull = typeof inFull === 'number' && Number.isFinite(inFull) && inFull >= 0 ? inFull : DECISIONS_IN_FULL
   coordinatorChanges = (options as Record<string, unknown>).coordinator_changes === true
   timingsOn = (options as Record<string, unknown>).timings === true
-  if (timingsOn && timingsSince === '') timingsSince = new Date().toISOString()
 
   // Claude's note_finding: the finding goes on the board; Claude is told its id.
   on('tool.run', { tool: NOTE_FINDING_TOOL }, async ($, e) => {

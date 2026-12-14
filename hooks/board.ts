@@ -10,8 +10,8 @@ import { COORDINATOR_HEADER } from './requests'
 // Measured 2026-12-14 on the 15 boards of the last 14 days: a median of 22,116
 // characters, sent 258 times in 3 days (about once per compaction), the
 // decisions 10–17k and the open findings up to 19k of it.
-// The soft size of the definition, in characters: the person's target of
-// 1,500–2,000 tokens (decision d34, 2026-12-14) at 3.5–4 characters a token.
+// The soft size of the definition, in characters: the target of 1,500–2,000
+// tokens given for 0.11.0 (2026-12-14), at 3.5–4 characters a token.
 // What must stay (name, background, goals and their rules, plan, task order,
 // pins, what waits on the person, high findings) is always told, also past it;
 // the newest decisions and the other open findings fill what is left of it,
