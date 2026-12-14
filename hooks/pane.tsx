@@ -5,8 +5,9 @@
 // plain buttons; and the engine's own task list: ■ in progress, □ pending, ✓ done.
 import type { Color, ElementTable, RenderChildren } from 'claude-code'
 
-import type { AgentDetail, BoardFile, Goal, Peer, PlanText, ProjectLog, TaskRow, TaskStatus, View } from '../types'
+import type { AgentDetail, BoardFile, Goal, Peer, PlanText, ProjectLog, TaskRow, TaskStatus, TaskTools, View } from '../types'
 import type { Move } from './board'
+import { TASK_TOOLS_ENV, TASK_TOOLS_LINE } from './tasktools'
 import { waitingOn } from './messages'
 import { composeView, messageDetail, messagesView } from './pane-messages'
 import { agentDetail, agentsView } from './pane-agents'
@@ -44,6 +45,8 @@ export type PaneModel = {
   agentDetail: AgentDetail | null
   // The project decision log as last read.
   projectLog: ProjectLog | null
+  // Whether the model has the task tools.
+  taskTools: TaskTools
 }
 
 export type PaneActions = {
@@ -60,6 +63,7 @@ export type PaneActions = {
   deleteTask: (id: string) => void
   cancelDelete: () => void
   toggleDone: () => void
+  turnOnTaskTools: () => void
   setName: (name: string) => void
   setBackground: (background: string) => void
   addGoal: (text: string) => void
@@ -288,6 +292,35 @@ function taskRow(E: ElementTable, act: PaneActions, task: TaskRow, idWidth: numb
   )
 }
 
+// While the model has no task tools: why, and the button that sets the variable.
+function taskToolsNotice(E: ElementTable, m: PaneModel, act: PaneActions) {
+  const { Box, Text, Button } = E
+  const { state, path, reason } = m.taskTools
+  if (state === 'unknown' || state === 'on') return null
+  let detail
+  if (state === 'off')
+    detail = [
+      <Text key="why" dimColor>{`On this model Claude Code offers them only with ${TASK_TOOLS_ENV}=1.`}</Text>,
+      <Box key="turn-on-row" marginTop={1}>
+        <Button key="task-tools-on" label="Turn on" onPress={() => act.turnOnTaskTools()} />
+      </Box>,
+      <Text key="where" dimColor>{`Adds it to ${path}; your other settings stay as they are.`}</Text>,
+    ]
+  else if (state === 'checking') detail = [<Text key="checking" dimColor>{`Set in ${path}. Reading the tools again…`}</Text>]
+  else if (state === 'restart') detail = [<Text key="restart">{`${TASK_TOOLS_ENV} is set in ${path}. Restart Claude Code to load the task tools.`}</Text>]
+  else
+    detail = [
+      <Text key="manual">{`The board did not change ${path}: ${reason}. Add this to it by hand, then restart Claude Code:`}</Text>,
+      <Text key="line">{TASK_TOOLS_LINE}</Text>,
+    ]
+  return (
+    <Box key="task-tools" flexDirection="column" marginBottom={1}>
+      <Text color="warning">{"⚠ Claude can't make tasks in this session: the task tools are off."}</Text>
+      {detail}
+    </Box>
+  )
+}
+
 function taskList(E: ElementTable, m: PaneModel, act: PaneActions) {
   const { Box, Text, Button, Input } = E
   const active = m.tasks.filter(t => t.status === 'in_progress')
@@ -301,6 +334,7 @@ function taskList(E: ElementTable, m: PaneModel, act: PaneActions) {
 
   return (
     <Box flexDirection="column">
+      {taskToolsNotice(E, m, act)}
       <Box marginBottom={1}>
         <Input
           key={`add-task-${m.tasks.length}`}

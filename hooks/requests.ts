@@ -10,7 +10,7 @@ import { NO_GOAL, paneSubject, readTag, sameGoal } from './goals'
 // The board version that applies requests. The CLI compares the version a
 // running board writes in its presence file to this, so a session on an older
 // board is told to reload instead of waiting in silence.
-export const BOARD_VERSION = '0.9.0'
+export const BOARD_VERSION = '0.10.0'
 
 // A request id: also the file name, so the same id never runs twice.
 export const REQUEST_ID = /^[A-Za-z0-9_-]{1,80}$/

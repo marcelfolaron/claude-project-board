@@ -3,6 +3,7 @@ import type { On, SessionMessage } from 'claude-code'
 
 import { GOAL_RULES_VERSION } from './board'
 import { BOARD_VERSION, COORDINATOR_HEADER, COORDINATOR_OFF, COORDINATOR_WAKE, goalsRevision } from './requests'
+import { TASK_TOOLS_LINE, TASK_TOOLS_OFF } from './tasktools'
 
 const CONFIG = '/cfg'
 const SID = 's1'
@@ -46,7 +47,7 @@ const board = (fields: Record<string, unknown>) => ({
 
 // Everything beneath the mod: files on a map, the task tools writing them as
 // the engine does, the conversation's rows, a compaction that drops rows.
-function engine(on: On, tasks: Task[], boardText?: string, opts: { refuseRegisters?: number; noRemove?: boolean } = {}) {
+function engine(on: On, tasks: Task[], boardText?: string, opts: { refuseRegisters?: number; noRemove?: boolean; noTaskTools?: boolean; toolListFails?: boolean; dropWritesTo?: string } = {}) {
   const files = new Map<string, string>()
   const mtimes = new Map<string, number>()
   let mtime = 1
@@ -127,7 +128,8 @@ function engine(on: On, tasks: Task[], boardText?: string, opts: { refuseRegiste
   const writes: [string, string][] = []
   on('fs.write', (_, e) => {
     writes.push([e.path, e.text])
-    write(e.path, e.text)
+    // `dropWritesTo`: a write that reports done and does not land.
+    if (e.path !== opts.dropWritesTo) write(e.path, e.text)
     return { value: undefined }
   })
   // Claude Code 2.1.332 has no `$.fs.remove`: `noRemove` stands for it.
@@ -195,6 +197,17 @@ function engine(on: On, tasks: Task[], boardText?: string, opts: { refuseRegiste
     submits.push(e.text)
     return { text: e.text }
   })
+  // The model's tools. TaskStop is there either way, as in the engine; the
+  // task tools only until `noTaskTools`, and `setTaskTools` changes it.
+  let hasTaskTools = opts.noTaskTools !== true
+  const setTaskTools = (has: boolean) => {
+    hasTaskTools = has
+  }
+  on('tool.list', () => {
+    if (opts.toolListFails) throw new Error('tool list unavailable')
+    const names = [...(hasTaskTools ? ['TaskCreate', 'TaskGet', 'TaskList', 'TaskUpdate'] : []), 'TaskStop', 'Bash']
+    return { value: names.map(name => ({ name, description: '', mcp: false })) }
+  })
   on('tool.call', (_, e) => {
     // The engine stamps each call with an id; the record keeps what the mod asked.
     const { tool_use_id: _id, ...input } = e as unknown as Record<string, unknown>
@@ -229,7 +242,7 @@ function engine(on: On, tasks: Task[], boardText?: string, opts: { refuseRegiste
   // The rows that carried the board's definition.
   const definitionRows = () => session.appended().filter(row => row.message.content.some(b => String((b as { text?: string }).text).startsWith('Project board of this session')))
   const storedBoard = () => JSON.parse(files.get(BOARD_FILE) ?? 'null') as Record<string, unknown> | null
-  return { pane, toasts, store, putStore, storeHooks, allRows, definitionRows, agentConvos, agentList, files, write, writes, taskCalls, renames, dropped, session, clock, rows, storedBoard, registers: () => registers, convo, sends, submits, ghViews, ghCalls }
+  return { pane, toasts, store, putStore, storeHooks, allRows, definitionRows, agentConvos, agentList, files, write, writes, setTaskTools, taskCalls, renames, dropped, session, clock, rows, storedBoard, registers: () => registers, convo, sends, submits, ghViews, ghCalls }
 }
 
 const taskKeys = async (ui: { findAll: (q: { type: string }) => Promise<{ key: string | undefined }[]> }) =>
@@ -1742,4 +1755,126 @@ test('where the engine cannot remove a file (2.1.332), each request is applied o
   // The board marks a request `applying` before it applies it: a stop then is not run again.
   const receiptWrites = box.writes.filter(([path]) => path === `${RECEIPTS}/r1.json`).map(([, text]) => (JSON.parse(text) as { status: string }).status)
   expect(receiptWrites).toEqual(['applying', 'applied'])
+})
+
+// The task tools: off on newer models unless CLAUDE_CODE_ENABLE_TODO_TOOLS is set.
+const SETTINGS = `${CONFIG}/settings.json`
+const settingsWrites = (box: Box) => box.writes.filter(([path]) => path === SETTINGS)
+const taskToolsText = async (ui: { find: (q: { key: string }) => Promise<{ text?: string } | undefined> }) => (await ui.find({ key: 'task-tools' }))?.text
+
+test('with the task tools there, the Tasks tab shows no notice', async ($, on) => {
+  engine(on, TASK_LIST)
+  await $.session.start(START)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ key: 'task-tools' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('without the task tools, Turn on adds the variable to settings.json, keeps the rest, and the notice goes once the tools come', async ($, on) => {
+  const box = engine(on, [], undefined, { noTaskTools: true })
+  box.write(SETTINGS, '{\n    "model": "opus",\n    "env": {\n        "A": "b"\n    }\n}\n')
+  await $.session.start(START)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await taskToolsText(ui)).toContain("Claude can't make tasks in this session: the task tools are off.")
+  expect(await taskToolsText(ui)).toContain(`Adds it to ${SETTINGS}`)
+  await ui.press({ key: 'task-tools-on' })
+  expect(box.files.get(SETTINGS)).toBe('{\n    "model": "opus",\n    "env": {\n        "A": "b",\n        "CLAUDE_CODE_ENABLE_TODO_TOOLS": "1"\n    }\n}\n')
+  expect(await taskToolsText(ui)).toContain('Reading the tools again')
+  // Claude Code 2.1.337 and later load them within seconds.
+  box.setTaskTools(true)
+  await box.clock.advance(4000)
+  expect(await ui.find({ key: 'task-tools' })).toBeUndefined()
+  expect(box.toasts).toContain('The task tools are on.')
+  await box.clock.advance(3000)
+  expect(box.rows().some(row => row.includes('the person turned on the task tools'))).toBe(true)
+  await ui.unmount()
+})
+
+test('a settings.json that is missing is made with the variable alone; tools still missing after the write say restart', async ($, on) => {
+  const box = engine(on, [], undefined, { noTaskTools: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'task-tools-on' })
+  expect(box.files.get(SETTINGS)).toBe('{\n  "env": {\n    "CLAUDE_CODE_ENABLE_TODO_TOOLS": "1"\n  }\n}\n')
+  await box.clock.advance(4000)
+  expect(await taskToolsText(ui)).toContain('Restart Claude Code to load the task tools.')
+  expect(await ui.find({ key: 'task-tools-on' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('Turn on writes nothing to a settings.json that is not a JSON object, or that has the variable already', async ($, on) => {
+  const box = engine(on, [], undefined, { noTaskTools: true })
+  box.write(SETTINGS, '{ "model": "opus", // a comment\n}')
+  await $.session.start(START)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'task-tools-on' })
+  expect(settingsWrites(box)).toEqual([])
+  expect(await taskToolsText(ui)).toContain(`The board did not change ${SETTINGS}: it is not plain JSON.`)
+  expect(await taskToolsText(ui)).toContain(TASK_TOOLS_LINE)
+  await ui.unmount()
+})
+
+test('with the variable set already and the tools missing, Turn on writes nothing and says restart', async ($, on) => {
+  const box = engine(on, [], undefined, { noTaskTools: true })
+  box.write(SETTINGS, '{"env":{"CLAUDE_CODE_ENABLE_TODO_TOOLS":"1"}}')
+  await $.session.start(START)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'task-tools-on' })
+  await box.clock.advance(4000)
+  expect(settingsWrites(box)).toEqual([])
+  expect(await taskToolsText(ui)).toContain('Restart Claude Code')
+  await ui.unmount()
+})
+
+test('without the task tools, a task added in the pane or by the coordinator is refused with the reason, and no call is made', { options: { coordinator_changes: true } }, async ($, on) => {
+  const box = engine(on, [], JSON.stringify(board({ goals: [SHIP] })), { noTaskTools: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.input({ key: 'add-task-0', text: 'Write the README' })
+  expect((await ui.find({ type: 'Text', text: /The task tools are off/ }))?.text).toBe(`✕ ${TASK_TOOLS_OFF}`)
+  ask(box, 'r1', { kind: 'task.add', subject: 'Once', goal: 'g1' })
+  await box.clock.advance(3000)
+  expect(receiptOf(box, 'r1')).toMatchObject({ status: 'refused', reason: TASK_TOOLS_OFF })
+  // A bug made into a task, too.
+  const tool = $.tool.run as unknown as (input: Record<string, unknown>) => Promise<unknown>
+  await tool({ tool: 'mcp__project-board__note_finding', tool_use_id: 'n1', title: 'Leak in the poll' })
+  await ui.press({ key: 'tab-bugs' })
+  await ui.press({ key: 'finding-f1' })
+  await ui.press({ key: 'finding-task' })
+  expect(box.storedBoard()?.findings).toMatchObject([{ id: 'f1', status: 'open' }])
+  expect(box.taskCalls.filter(c => c.tool === 'TaskCreate')).toEqual([])
+  await ui.unmount()
+})
+
+test('tools the person turned on by hand are seen at the next turn', async ($, on) => {
+  const box = engine(on, [], undefined, { noTaskTools: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ key: 'task-tools' })).toBeDefined()
+  box.setTaskTools(true)
+  await $.turn.start({ text: 'hi', turnId: 't1' })
+  expect(await ui.find({ key: 'task-tools' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a tool list that cannot be read shows no notice and lets a task add go to the engine', async ($, on) => {
+  const box = engine(on, [], undefined, { toolListFails: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ key: 'task-tools' })).toBeUndefined()
+  await ui.input({ key: 'add-task-0', text: 'Write the README' })
+  expect(box.taskCalls.filter(c => c.tool === 'TaskCreate')).toHaveLength(1)
+  await ui.unmount()
+})
+
+test('a settings write that does not land is told, and the tools are not read as on', async ($, on) => {
+  const box = engine(on, [], undefined, { noTaskTools: true, dropWritesTo: SETTINGS })
+  box.write(SETTINGS, '{}')
+  await $.session.start(START)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'task-tools-on' })
+  expect(await taskToolsText(ui)).toContain(`The board did not change ${SETTINGS}: the file changed while the board wrote it.`)
+  await box.clock.advance(4000)
+  expect(await ui.find({ key: 'task-tools-on' })).toBeUndefined()
+  await ui.unmount()
 })
