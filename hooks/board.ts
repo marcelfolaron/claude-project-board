@@ -6,17 +6,30 @@ import { waitingOn } from './messages'
 import { GOAL_TAG_RULE, primaryGoal, readTag, secondaryGoal, untaggedLine } from './goals'
 import { COORDINATOR_HEADER } from './requests'
 
-// What the definition holds back, so that it stays small after each compaction
-// (measured 2026-12-07: a lead session's definition was 115,806 characters, 152
-// decisions in full, sent again after each of 5 compactions that day).
-// The newest decisions go in full, this many when the option is not set.
-export const DECISIONS_IN_FULL = 10
-// The 40 decided before those go by id, date and first 100 characters (fixed
-// choices); search_decisions gives one in full. Older ones are counted, not
-// listed, so the definition stays the same size as the log grows (the log of
-// one lead session grew by 152 decisions in a week).
-export const DECISIONS_LISTED = 40
-export const DECISION_INDEX_KEPT = 100
+// What the definition holds back, so that it stays small after each compaction.
+// Measured 2026-12-14 on the 15 boards of the last 14 days: a median of 22,116
+// characters, sent 258 times in 3 days (about once per compaction), the
+// decisions 10–17k and the open findings up to 19k of it.
+// The soft size of the definition, in characters: the target of 1,500–2,000
+// tokens given for 0.11.0 (2026-12-14), at 3.5–4 characters a token.
+// What must stay (name, background, goals and their rules, plan, task order,
+// pins, what waits on the person, high findings) is always told, also past it;
+// the newest decisions and the other open findings fill what is left of it,
+// and the rest is counted, with the search that gives each one.
+export const DEFINITION_BUDGET = 7000
+// At most this many of the newest decisions go in full, while they fit; the
+// option decisions_in_full sets it.
+export const DECISIONS_IN_FULL = 3
+// What a decision listed by its short form keeps of each part (fixed choices:
+// an answer has a median of 19 characters, a question 779).
+export const BRIEF_KEPT = { question: 100, answer: 120, words: 160 } as const
+// A question that waits on the person keeps more of it: it is a blocker.
+export const BLOCKER_QUESTION_KEPT = 200
+// A change note keeps this much of a decided question; the answer and the
+// person's words go whole.
+export const CHANGE_QUESTION_KEPT = 200
+// A listed finding that is not high keeps this much of its title.
+export const FINDING_TITLE_KEPT = 90
 // A send with no answer is told to Claude for 24 hours (a fixed choice); the
 // Messages tab keeps it until the person stops waiting.
 export const WAITING_TOLD_HOURS = 24
@@ -317,8 +330,32 @@ const shorten = (text: string, kept: number): string => {
   return line.length > kept ? `${line.slice(0, kept)}…` : line
 }
 
-// An earlier decision as the definition lists it: enough to know it exists.
-const indexLine = (d: Decision): string => `${d.id} (${d.decidedAt.slice(0, 10)}): ${shorten(d.question !== '' ? d.question : d.answer, DECISION_INDEX_KEPT)}`
+// A text on one line, cut to `kept` characters with a mark that it was cut. A
+// `kept` that is not finite keeps the text whole, its lines too.
+const brief = (text: string, kept: number): { text: string; isCut: boolean } => {
+  if (!Number.isFinite(kept)) return { text: text.trim(), isCut: false }
+  const line = text.trim().replace(/\s+/g, ' ')
+  return line.length > kept ? { text: `${line.slice(0, Math.max(0, kept))}…`, isCut: true } : { text: line, isCut: false }
+}
+
+// A decision in short: its question, its answer and the person's words, each
+// cut to what `kept` keeps. `isCut`: search_decisions with its id gives more.
+// `isQuoted` puts the question and the answer in quotes, as change notes do.
+export function decisionBrief(d: Decision, kept: { question: number; answer: number; words: number }, isQuoted = false): { text: string; isCut: boolean } {
+  const say = (text: string): string => (isQuoted ? quote(text) : text)
+  const question = brief(d.question, kept.question)
+  const answer = brief(d.answer, kept.answer)
+  const hasWords = d.words !== '' && d.words !== d.answer
+  const words = brief(d.words, kept.words)
+  const what = d.question !== '' ? `${say(question.text)} → ${say(answer.text)}` : say(answer.text)
+  return {
+    text: `${what}${hasWords ? `. Their words: ${quote(words.text)}` : ''}`,
+    isCut: (d.question !== '' && question.isCut) || answer.isCut || (hasWords && words.isCut),
+  }
+}
+
+// An earlier decision as the definition lists it: its id, date and short form.
+const indexLine = (d: Decision): string => `${d.id} (${d.decidedAt.slice(0, 10)}): ${decisionBrief(d, BRIEF_KEPT).text}`
 
 // The standing decisions from the one decided first to the one decided last;
 // two decided at the same time keep their order in the log.
@@ -328,8 +365,13 @@ const byDecided = (standing: readonly Decision[]): Decision[] =>
     .sort((a, b) => a.d.decidedAt.localeCompare(b.d.decidedAt) || a.at - b.at)
     .map(x => x.d)
 
-// The last `count` of a list; none for 0.
-const lastOf = <T>(list: readonly T[], count: number): T[] => list.slice(Math.max(0, list.length - Math.max(0, Math.floor(count))))
+// How many characters lines take as one text, a line break after each.
+const sizeOf = (lines: readonly string[]): number => lines.reduce((n, line) => n + line.length + 1, 0)
+
+// What the definition says of the findings it does not list, and how to get them.
+export const SEARCH_FINDINGS_LINE =
+  '- mcp__project-board__search_findings finds findings by words, or gives one in full by its id (f12); load it with ToolSearch if you see only its name.'
+export const CLOSE_FINDING_LINE = '- a finding you fixed, or found is not a bug, you close with mcp__project-board__close_finding'
 
 // What the board says under the goals: the first goal not done is the one the
 // session works on; while every open task of it waits, the next goal not done
@@ -360,86 +402,156 @@ const decisionLine = (d: Decision): string => {
 }
 
 // The full definition: sent at the first turn that has one, and again when a
-// compaction dropped the row that carried it.
+// compaction dropped the row that carried it. It keeps to DEFINITION_BUDGET
+// characters where it can: what must stay is always told (the person's name,
+// background, goals and their rules, plan, task order and pins; what waits on
+// the person; the high findings), and the newest decisions and the other open
+// findings fill what is left. The rest is counted, with the search for it.
 // `unpinned`: pins Claude was told of that no longer stand, named so an
 // earlier note is not taken as still true.
 // `told.now`: the time, to leave out sends older than WAITING_TOLD_HOURS ('' or
 // none keeps them all). `told.decisionsInFull`: how many of the newest standing
-// decisions go in full; the earlier ones go by id and first words.
+// decisions are always told: in full while they fit, else in short; the
+// earlier ones in short while they fit. `told.budget`: the size it keeps to.
 export function definitionText(
   board: BoardFile,
   tasks: readonly TaskRow[],
   pins: readonly PinRow[] = [],
   repo = '',
   unpinned: readonly PinRow[] = [],
-  told: { now?: string; decisionsInFull?: number } = {},
+  told: { now?: string; decisionsInFull?: number; budget?: number } = {},
 ): string {
-  const lines = [
+  const head = [
     isBoardEmpty(board)
       ? 'Project board of this session, from the project-board pane.'
       : 'Project board of this session. The person keeps it in the project-board pane: their standing definition of the work, to follow alongside their prompts.',
   ]
-  if (board.name.trim() !== '') lines.push(`Name: ${board.name.trim()}`)
-  if (board.background.trim() !== '') lines.push('Background:', board.background.trim())
+  if (board.name.trim() !== '') head.push(`Name: ${board.name.trim()}`)
+  if (board.background.trim() !== '') head.push('Background:', board.background.trim())
   if (board.goals.length > 0) {
-    lines.push('Goals:')
-    for (const goal of board.goals) lines.push(`- [${goal.isDone ? 'x' : ' '}] ${goal.id}: ${goal.text}`)
+    head.push('Goals:')
+    for (const goal of board.goals) head.push(`- [${goal.isDone ? 'x' : ' '}] ${goal.id}: ${goal.text}`)
     const primary = primaryGoal(board.goals)
     if (primary) {
       const secondary = secondaryGoal(board.goals)
-      lines.push(`Primary goal (the first goal not done): ${primary.id}: ${primary.text}`)
-      if (secondary) lines.push(`Secondary goal (the next goal not done; its tasks while every open task of the primary waits): ${secondary.id}: ${secondary.text}`)
-      lines.push(goalsRule(secondary !== undefined), GOAL_TAG_RULE)
+      // By id: the list above gives each goal's words.
+      head.push(`Primary goal (the first goal not done): ${primary.id}`)
+      if (secondary) head.push(`Secondary goal (the next goal not done; its tasks while every open task of the primary waits): ${secondary.id}`)
+      head.push(goalsRule(secondary !== undefined), GOAL_TAG_RULE)
       const untagged = untaggedLine(tasks, board.goals)
-      if (untagged !== null) lines.push(untagged)
+      if (untagged !== null) head.push(untagged)
     }
   }
-  if (board.plan?.by === 'person') lines.push(`Plan: ${board.plan.path} (the person keeps it under the goals; read it for the steps and follow it)`)
+  if (board.plan?.by === 'person') head.push(`Plan: ${board.plan.path} (the person keeps it under the goals; read it for the steps and follow it)`)
   if (board.order.length > 0) {
     const open = openOrder(tasks, board.order)
-    if (open.length > 0) lines.push(`Task order the person set (top first, work in this order): ${open.join(', ')}`)
+    if (open.length > 0) head.push(`Task order the person set (top first, work in this order): ${open.join(', ')}`)
   }
-  const standing = board.decisions.filter(isStanding)
-  if (standing.length > 0) {
-    const ordered = byDecided(standing)
-    const full = new Set(lastOf(ordered, told.decisionsInFull ?? DECISIONS_IN_FULL).map(d => d.id))
-    const rest = ordered.filter(d => !full.has(d.id))
-    const listed = new Set(lastOf(rest, DECISIONS_LISTED).map(d => d.id))
-    const older = rest.length - listed.size
-    lines.push("The person's decisions in this session (their decision log, the record; follow them, and ask before going against one):")
-    if (older > 0) {
-      lines.push(
-        `- ${older} older decision${older === 1 ? ' is' : 's are'} in the log only. Search it by words (mcp__project-board__search_decisions) before you ask the person to decide something, and before you act where they may have decided.`,
-      )
-    }
-    if (listed.size > 0) {
-      lines.push(
-        `- ${listed.size} earlier decision${listed.size === 1 ? '' : 's'}, each by its id, date and first words. mcp__project-board__search_decisions with the id gives one in full: read it before you act on its subject or ask the person about it.`,
-      )
-      for (const d of standing.filter(x => listed.has(x.id))) lines.push(`  - ${indexLine(d)}`)
-    }
-    for (const d of standing.filter(x => full.has(x.id))) lines.push(`- ${decisionLine(d)}`)
-  }
+
+  const pinLines: string[] = []
   if (pins.length > 0 || unpinned.length > 0) {
-    lines.push(`The person's pinned project decisions for ${repo} (shared by every session of the project; follow them, and ask before going against one):`)
-    for (const pin of pins) lines.push(`- ${pin.line}`)
-    for (const gone of unpinned) lines.push(`- no longer pinned or withdrawn: ${gone.id} (${gone.line})`)
+    pinLines.push(`The person's pinned project decisions for ${repo} (shared by every session of the project; follow them, and ask before going against one):`)
+    for (const pin of pins) pinLines.push(`- ${pin.line}`)
+    for (const gone of unpinned) pinLines.push(`- no longer pinned or withdrawn: ${gone.id} (${gone.line})`)
   }
+
   const waiting = toldWaiting(board.messages, told.now ?? '')
   const findings = openFindings(board)
+  const high = findings.filter(f => f.severity === 'high')
+  const others = findings.filter(f => f.severity !== 'high')
   const unconfirmed = board.decisions.filter(toConfirm)
   const asked = board.decisions.filter(d => d.status === 'open')
   const planModeFile = board.plan?.by === 'plan-mode' ? board.plan.path : ''
-  if (waiting.length > 0 || findings.length > 0 || unconfirmed.length > 0 || asked.length > 0 || planModeFile !== '') {
-    lines.push('Tracked by the board from this conversation (not the person\'s words):')
-    if (planModeFile !== '') lines.push(`- the plan file plan mode wrote: ${planModeFile}`)
-    for (const w of waiting) lines.push(`- waiting on a reply from ${w.peer} to the message sent ${w.at}: ${quote(shorten(w.text, WAITING_TEXT_KEPT))}`)
-    for (const f of findings) lines.push(`- open finding ${f.id} (${f.severity}): ${f.title}${f.location !== '' ? ` at ${f.location}` : ''}`)
-    if (findings.length > 0) lines.push('- a finding you fixed, or found is not a bug, you close with mcp__project-board__close_finding')
-    for (const d of unconfirmed) lines.push(`- decision ${d.id}, recorded by Claude, not yet confirmed by the person: ${d.question} → ${d.answer}`)
-    for (const d of asked) lines.push(`- decision ${d.id} waits for the person: ${d.question} (options: ${d.options.map(o => o.label).join('; ')})`)
+  const isTracking = waiting.length > 0 || findings.length > 0 || unconfirmed.length > 0 || asked.length > 0 || planModeFile !== ''
+  const standing = byDecided(board.decisions.filter(isStanding))
+  const decisionsHeader =
+    standing.length === 0
+      ? []
+      : [
+          "The person's decisions in this session (their decision log, the record; follow them, and ask before going against one):",
+          `- ${standing.length} decision${standing.length === 1 ? '' : 's'} in the log; the newest are below. Search the log by words (mcp__project-board__search_decisions) before you ask the person to decide something, and before you act where they may have decided; search by an id (d12) gives that decision in full, with its options.`,
+        ]
+  const othersCountLine = (left: number): string[] => {
+    if (left === 0) return []
+    const unlisted = others.slice(0, left)
+    const medium = unlisted.filter(f => f.severity === 'medium').length
+    const low = unlisted.length - medium
+    const parts = [...(medium > 0 ? [`${medium} medium`] : []), ...(low > 0 ? [`${low} low`] : [])]
+    return [`- ${left} more open finding${left === 1 ? '' : 's'} (${parts.join(', ')}), not listed here.`]
   }
-  lines.push('A later "Project board change" note says what the person changed.')
+  const findingsTail = findings.length > 0 ? [SEARCH_FINDINGS_LINE, CLOSE_FINDING_LINE] : []
+  const tracked = [
+    ...(planModeFile !== '' ? [`- the plan file plan mode wrote: ${planModeFile}`] : []),
+    ...waiting.map(w => `- waiting on a reply from ${w.peer} to the message sent ${w.at}: ${quote(shorten(w.text, WAITING_TEXT_KEPT))}`),
+    ...high.map(f => `- open finding ${f.id} (high): ${f.title}${f.location !== '' ? ` at ${f.location}` : ''}`),
+  ]
+  const blockers = [
+    ...unconfirmed.map(d => `- decision ${d.id}, recorded by Claude, not yet confirmed by the person: ${decisionBrief(d, BRIEF_KEPT).text}`),
+    ...asked.map(d => `- decision ${d.id} waits for the person: ${brief(d.question, BLOCKER_QUESTION_KEPT).text} (options: ${d.options.map(o => o.label).join('; ')})`),
+  ]
+  const trackedHeader = isTracking ? ["Tracked by the board from this conversation (not the person's words):"] : []
+  const footer = 'A later "Project board change" note says what the person changed.'
+
+  // What is always told, with the count of the findings as if none were listed.
+  const fixed = sizeOf([...head, ...decisionsHeader, ...pinLines, ...trackedHeader, ...tracked, ...othersCountLine(others.length), ...findingsTail, ...blockers, footer])
+  const room = Math.max(0, (told.budget ?? DEFINITION_BUDGET) - fixed)
+
+  // The newest of the other open findings, by id and title, while they fit:
+  // first in up to half the room, then in what the decisions leave.
+  const findingLine = (f: Finding): string => `- open finding ${f.id} (${f.severity}): ${brief(f.title, FINDING_TITLE_KEPT).text}`
+  const newestOthers = [...others].reverse()
+  const listedFindings = new Set<string>()
+  let findingsUsed = 0
+  const fillFindings = (limit: number): void => {
+    for (const f of newestOthers.slice(listedFindings.size)) {
+      const size = findingLine(f).length + 1
+      if (findingsUsed + size > limit) return
+      listedFindings.add(f.id)
+      findingsUsed += size
+    }
+  }
+  fillFindings(Math.floor(room / 2))
+
+  // The newest decisions: the first `inFull` always, in full while they fit,
+  // the earlier ones in short while they fit, in the room the findings left.
+  const inFull = Math.max(0, Math.floor(told.decisionsInFull ?? DECISIONS_IN_FULL))
+  const decisionRoom = room - findingsUsed
+  const decisionLines = new Map<string, string>()
+  let used = 0
+  let isFullLeft = true
+  for (const [n, d] of [...standing].reverse().entries()) {
+    const full = `- ${decisionLine(d)}`
+    const short = `- ${indexLine(d)}`
+    const isAlways = n < inFull
+    // Once one goes in short, the older ones do too: the newest say the most.
+    const isFull = isAlways && isFullLeft && used + full.length + 1 <= decisionRoom
+    if (!isFull) isFullLeft = false
+    const line = isFull ? full : short
+    if (!isAlways && used + line.length + 1 > decisionRoom) break
+    decisionLines.set(d.id, line)
+    used += line.length + 1
+  }
+  fillFindings(room - used)
+
+  const lines = [...head]
+  if (standing.length > 0) {
+    // Every decision told in full: the log has nothing more to give, so no line about searching it.
+    const isAllFull = standing.every(d => decisionLines.get(d.id) === `- ${decisionLine(d)}`)
+    lines.push(...(isAllFull ? decisionsHeader.slice(0, 1) : decisionsHeader), ...standing.flatMap(d => decisionLines.get(d.id) ?? []))
+  }
+  lines.push(...pinLines)
+  if (isTracking) {
+    const listed = others.filter(f => listedFindings.has(f.id))
+    lines.push(
+      ...trackedHeader,
+      ...tracked,
+      ...listed.map(findingLine),
+      ...othersCountLine(others.length - listed.length),
+      ...findingsTail,
+      ...blockers,
+    )
+  }
+  lines.push(footer)
   return lines.join('\n')
 }
 
@@ -456,7 +568,7 @@ export const DELETE_REFUSAL =
   'The project board does not let Claude delete tasks: only the person deletes them, in the board pane. If the work of this task is done, mark it completed (TaskUpdate, status completed). If it is a duplicate or no longer needed, mark it completed and say so in its subject. If work is left, keep it open and change its subject to say what is left.'
 
 export const TOOLS_NOTE =
-  "This session's project board gives you two tools. If you see only their names, load them with ToolSearch (select:mcp__project-board__log_decision,mcp__project-board__note_finding). Before you ask the person to decide something, search the log with mcp__project-board__search_decisions: they may have decided it. mcp__project-board__log_decision is the session's decision log: every time you ask the person to decide something, blocking or not, post it there too (the question, the options with what each does, your recommendation) and name its id in your chat question; when the person answers in chat, record the answer against that id with their exact words as `quote`. Answers given through AskUserQuestion are logged by the board itself. mcp__project-board__note_finding notes a bug or problem outside the current task, to fix later, without stopping your work; mcp__project-board__close_finding closes one once it is fixed (name the PR or commit) or found not to be a bug. " + TASK_RULE
+  "This session's project board gives you two tools. If you see only their names, load them with ToolSearch (select:mcp__project-board__log_decision,mcp__project-board__note_finding). Before you ask the person to decide something, search the log with mcp__project-board__search_decisions: they may have decided it. mcp__project-board__log_decision is the session's decision log: every time you ask the person to decide something, blocking or not, post it there too (the question, the options with what each does, your recommendation) and name its id in your chat question; when the person answers in chat, record the answer against that id with their exact words as `quote`. Answers given through AskUserQuestion are logged by the board itself. mcp__project-board__note_finding notes a bug or problem outside the current task, to fix later, without stopping your work; mcp__project-board__close_finding closes one once it is fixed (name the PR or commit) or found not to be a bug. mcp__project-board__search_findings finds findings by words, or gives one in full by its id (f12): the board lists only some of them. " + TASK_RULE
 
 // The open tasks as one string: a nudge is sent once for each set of them.
 export const openTasksSignature = (tasks: readonly TaskRow[]): string =>

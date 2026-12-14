@@ -33,6 +33,8 @@ const USAGE = `Usage: board <command> [options]   (JSON on stdout)
   blockers [<session>]          Open questions to the person, unconfirmed decisions, unanswered messages, open bugs
   changes --since <time> [<session>]
                                 What changed after <time> (ISO time, or an age: 30m, 2h, 1d)
+  timings [<session>]           How long each board's hooks and polls took and how big its notes were,
+                                for the sessions where the plugin option timings is on
 
 Changes (the board in that session applies them and answers with a receipt):
 
@@ -533,6 +535,31 @@ function messageCommand(world, env, positional, flags) {
   return send(world, env, world.resolve(query), { kind: 'message', text: textOf(words, 'message') }, flags, requestIdOf(flags))
 }
 
+// The sums each board wrote while its option timings was on (hooks/timings.ts):
+// labels, counts, milliseconds and sizes, newest first.
+function timingsCommand(world, positional) {
+  const only = positional[0] === undefined ? null : world.resolve(positional[0])
+  const rows = []
+  const seen = new Set()
+  for (const dir of world.boardDirs) {
+    for (const name of list(join(dir, 'timings'))) {
+      if (!/^[0-9a-f-]{8,}\.json$/i.test(name)) continue
+      const sessionId = name.slice(0, -5)
+      if (seen.has(sessionId) || (only !== null && sessionId !== only)) continue
+      seen.add(sessionId)
+      const file = readJson(join(dir, 'timings', name))
+      if (file === null || typeof file.ops !== 'object' || file.ops === null) continue
+      rows.push({ sessionId, name: world.describe(sessionId, false).session.name, boardVersion: String(file.boardVersion ?? ''), since: file.since ?? null, at: file.at ?? null, ops: file.ops })
+    }
+  }
+  rows.sort((a, b) => String(b.at ?? '').localeCompare(String(a.at ?? '')))
+  return {
+    ok: true,
+    sessions: rows,
+    ...(rows.length === 0 ? { note: "No board has written timings. Turn on the plugin option timings (Record the board's timings and sizes); a session writes them once a minute." } : {}),
+  }
+}
+
 function receiptCommand(world, positional) {
   const [query, requestId] = positional
   if (requestId === undefined) throw new UsageError('receipt <session> <request-id>')
@@ -564,6 +591,7 @@ export function runBoard(argv, env, now = Date.now()) {
     if (command === 'task') return taskCommand(world, env, rest, flags)
     if (command === 'message') return messageCommand(world, env, rest, flags)
     if (command === 'receipt') return receiptCommand(world, rest)
+    if (command === 'timings') return { code: 0, value: timingsCommand(world, rest) }
     throw new UsageError(`Unknown command "${command}".`)
   } catch (error) {
     const isUsage = error instanceof UsageError

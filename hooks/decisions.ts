@@ -152,16 +152,23 @@ type Searchable = Pick<Decision, 'id' | 'question' | 'answer' | 'words' | 'recom
 export function searchDecisions<T extends Searchable>(log: readonly T[], query: string): T[] {
   const id = /^[dp]\d+$/i.exec(query.trim())?.[0].toLowerCase()
   if (id !== undefined) return log.filter(d => d.id.toLowerCase() === id)
+  return log.filter(d => holdsEveryWord([d.question, d.answer, d.words, d.recommendation, ...d.options.flatMap(o => [o.label, o.effect])].join('\n'), query))
+}
+
+// Whether a text holds every word of the query, in any case; a query of no
+// words holds none. The decision search and the findings search both use it.
+export function holdsEveryWord(text: string, query: string): boolean {
   const words = query
     .toLowerCase()
     .split(/\s+/)
     .filter(w => w !== '')
-  if (words.length === 0) return []
-  return log.filter(d => {
-    const text = [d.question, d.answer, d.words, d.recommendation, ...d.options.flatMap(o => [o.label, o.effect])].join('\n').toLowerCase()
-    return words.every(w => text.includes(w))
-  })
+  if (words.length === 0) return false
+  const lower = text.toLowerCase()
+  return words.every(w => lower.includes(w))
 }
+
+// Whether a query is one id: d12, p3.
+export const isIdQuery = (query: string): boolean => /^[dp]\d+$/i.test(query.trim())
 
 const STATUS_WORDS: Record<Decision['status'], string> = { open: 'open, waits for the person', decided: 'decided', withdrawn: 'withdrawn, no longer stands' }
 
@@ -171,12 +178,17 @@ const BY_WORDS: Record<Decision['by'], string> = {
   person: 'written by the person',
 }
 
-// One search result as Claude reads it: what it is, who it is from, where it stands.
-export function decisionResultLine(d: Decision): string {
+// One search result as Claude reads it: what it is, who it is from, where it
+// stands. `isFull` (a search by its id) adds its options with what each does,
+// and the recommendation: what a short form of it leaves out.
+export function decisionResultLine(d: Decision, isFull = false): string {
   const status = d.by === 'claude' && d.status === 'decided' && !d.isConfirmed ? 'decided, not yet confirmed by the person' : STATUS_WORDS[d.status]
   const when = (d.decidedAt !== '' ? d.decidedAt : d.at).slice(0, 10)
   const what = d.status === 'open' ? `${d.question} (options: ${d.options.map(o => o.label).join('; ')})` : d.question !== '' ? `${d.question} → ${d.answer}` : d.answer
-  return `- ${d.id} [${status}; ${BY_WORDS[d.by]}; ${when}] ${what}${d.words !== '' && d.words !== d.answer ? `. Their words: ${JSON.stringify(d.words)}` : ''}`
+  const line = `- ${d.id} [${status}; ${BY_WORDS[d.by]}; ${when}] ${what}${d.words !== '' && d.words !== d.answer ? `. Their words: ${JSON.stringify(d.words)}` : ''}`
+  if (!isFull) return line
+  const options = d.options.map(o => `  - ${o.label}${o.effect !== '' ? `: ${o.effect}` : ''}`)
+  return [line, ...(options.length > 0 ? ['  Options:', ...options] : []), ...(d.recommendation !== '' ? [`  Recommended: ${d.recommendation}`] : [])].join('\n')
 }
 
 // One project decision as a search result: which project, pinned or not.
@@ -193,7 +205,7 @@ export const SEARCH_DECISIONS_SPEC = {
   // one it keeps, and Claude must know it exists before it asks the person.
   isDeferred: false,
   description:
-    "Searches this session's decision log on the project board: what the person decided, open questions to them, decisions Claude recorded that they have not confirmed. Before you ask the person to decide something, search for it: they may have decided it already. Every word of the query must appear; a query that is one id (d12) gives that decision in full. Each result says its status and who it is from.",
+    "Searches this session's decision log on the project board: what the person decided, open questions to them, decisions Claude recorded that they have not confirmed. Before you ask the person to decide something, search for it: they may have decided it already. Every word of the query must appear; a query that is one id (d12) gives that decision in full, with its options and what each does. Each result says its status and who it is from.",
   inputSchema: {
     type: 'object',
     properties: { query: { type: 'string', description: 'Words the decision holds, such as "decision log scope", or one id, such as "d12".' } },

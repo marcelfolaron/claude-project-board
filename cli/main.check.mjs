@@ -139,6 +139,25 @@ test('the board version the CLI expects is the plugin version', () => {
   assert.equal(/export const BOARD_VERSION = '([^']+)'/.exec(source)?.[1], plugin.version)
 })
 
+test('timings gives the sums each board wrote, by session, newest first; one session by id; a note when there are none', () => {
+  const none = board_('timings')
+  assert.equal(none.code, 0)
+  assert.deepEqual(none.out.sessions, [])
+  assert.match(none.out.note, /option timings/)
+  const ops = { scan: { n: 2, ms: 3.5, maxMs: 2, size: 0, maxSize: 0 }, 'note.definition': { n: 1, ms: 0, maxMs: 0, size: 6200, maxSize: 6200 } }
+  write(join(data, 'timings', `${RUNNING}.json`), json({ sessionId: RUNNING, boardVersion: '0.11.0', since: '2026-12-14T00:00:00.000Z', at: '2026-12-14T00:02:00.000Z', ops }))
+  write(join(data, 'timings', `${OLD}.json`), json({ sessionId: OLD, boardVersion: '0.11.0', since: '2026-12-13T00:00:00.000Z', at: '2026-12-13T00:01:00.000Z', ops: {} }))
+  write(join(data, 'timings', 'not-a-session.json'), '{}')
+  const all = board_('timings')
+  assert.deepEqual(all.out.sessions.map(s => [s.sessionId, s.at]), [[RUNNING, '2026-12-14T00:02:00.000Z'], [OLD, '2026-12-13T00:01:00.000Z']])
+  assert.deepEqual(all.out.sessions[0].ops, ops)
+  assert.equal(all.out.sessions[0].name, 'paper-metadata')
+  // By id: the fixture's two boards share their name and their first characters.
+  const one = board_('timings', RUNNING)
+  assert.deepEqual(one.out.sessions.map(s => s.sessionId), [RUNNING])
+  rmSync(join(data, 'timings'), { recursive: true, force: true })
+})
+
 test('get gives the goals revision a goal change can carry', () => {
   assert.match(board_('get', 'paper-metadata').out.goalsRevision, /^[0-9a-f]{8}$/)
 })

@@ -239,14 +239,23 @@ command's result, and the delete refusal as the tool's error.
   something on the Project tab, and again at the next turn when a compaction removed it. While a goal
   is open, it is also sent again once when the goal rules changed since it was last sent (0.7.0
   changed them), so a session that reloads the board is told the new rules at its next turn.
-  It is kept small, because it is sent again after every compaction:
-  - **Decisions:** the `decisions_in_full` decisions you decided last go in full. The 40 decided
-    before them go as one line each (its id, its date and the first 100 characters of its
-    question), and Claude is told to read one with `search_decisions` (a query that is one id,
-    `d12`, gives that decision) before it acts on its subject or asks you about it. Older ones are
-    counted, and Claude is told to search the log by words before it asks you to decide something
-    or acts where you may have decided. So the definition stays the same size as the log grows.
-    Pinned project decisions always go in full: pin what every later turn must hold.
+  It is kept to about 7,000 characters (1,500 to 2,000 tokens), because it is sent again after
+  every compaction (0.10.0 sent a median of 18,000 characters and up to 43,000 on the boards of
+  2026-12). What must hold at every turn is always told in full, also when it alone is larger: the
+  name, background, goals and their rules, plan, task order, pinned project decisions, what waits on
+  you (open questions, decisions Claude recorded that you have not confirmed, sends with no answer)
+  and the high findings. The newest decisions and the other open findings fill what is left; the
+  rest is counted, with the search that gives each one:
+  - **Decisions:** the `decisions_in_full` decisions you decided last (3 by default) are always told:
+    in full while they fit, else in short. The earlier ones go in short while they fit: id, date,
+    the first 100 characters of the question, the answer (up to 120) and your words (up to 160).
+    Claude is told how many the log holds, and to search it (`search_decisions`) before it asks you
+    to decide something or acts where you may have decided; a query that is one id, `d12`, gives
+    that decision in full, with its options and what each does. So the definition stays the same
+    size as the log grows. A question to you is cut at 200 characters, with all its options.
+  - **Findings:** the high ones in full, with their place; the others newest first, by id, severity
+    and the first 90 characters of the title, while they fit; the rest counted by severity.
+    `search_findings` gives them by words, or one in full by its id.
   - **Waiting on a reply:** a send with no answer is told for 24 hours, by its first 160 characters.
     The Messages tab keeps it until you stop waiting.
   - **Primary and secondary goal:** the first goal not done, and the next one. Claude is told to
@@ -261,7 +270,10 @@ command's result, and the delete refusal as the tool's error.
     that carry no tag yet (see Goal tags): that part the board does hold Claude to.
 - **Change notes:** what you change in the pane goes as one note, 3 s after your last change: a new
   task, a description with its full text, a new background, a reply you sent, a PR you added, a
-  decision you made, an edit of the plan (Claude is told to read the plan again).
+  decision you made, an edit of the plan (Claude is told to read the plan again). A decision you
+  make goes with your answer and your words whole and its question cut at 200 characters (the
+  question was 96% of these notes); Claude reads the rest with `search_decisions`. A confirm or a
+  withdraw goes in short.
 - **Lost subagents:** after the session's process starts again, the subagents that were at work and
   are gone (see Idle nudge).
 - **When:** a note waits for the session's next model request. In an idle session it goes with your
@@ -270,8 +282,9 @@ command's result, and the delete refusal as the tool's error.
   or write, an idle session starts a turn to read it (one turn for a quick run of presses); a
   running turn reads it at its next step. A confirm starts no turn: Claude recorded that answer
   from your own words and acts on it already, and a turn reads the session's whole context.
-- **Five tools:** `add_goal` (a goal at the end of your goals; see Goal tags), `note_finding` (a bug for later), `close_finding` (a bug fixed, or not a bug, with
-  the reason), `log_decision` (a decision you gave, or a
+- **Six tools:** `add_goal` (a goal at the end of your goals; see Goal tags), `note_finding` (a bug for later), `close_finding` (a bug fixed, or not a bug, with
+  the reason), `search_findings` (the bugs by words, or one in full by its id; deferred, so it costs
+  nothing until Claude loads it), `log_decision` (a decision you gave, or a
   question for you) and `search_decisions` (looks up the session's and the project's decision logs
   before Claude asks you something; every result says its status, who it is from and, for a project
   decision, whether it is pinned). Claude Code lists them as `mcp__project-board__note_finding` and
@@ -296,6 +309,7 @@ Run it from the plugin's folder: your clone, or
 | `board sessions [--all]` | The running sessions: id, name, account, folder, status (such as idle or busy), Claude Code version, the primary and secondary goal, task counts and blocker counts. `--all` adds every board kept on this computer that holds something. |
 | `board get <session>` | One session's board file, its tasks in board order (each with its goal tag, the goal's role now, owner and file time) and its blockers. |
 | `board blockers [<session>]` | Open questions to you, decisions Claude recorded that you have not confirmed, messages to other sessions with no answer, bugs not closed. Without a session: each running session that has one. |
+| `board timings [<session>]` | Where the option `timings` is on: each board's sums since it started, per label (a hook, a poll, a file write, a kind of note to Claude): runs, total and longest ms, total and largest size. Newest first. |
 | `board changes --since <time> [<session>]` | What changed after the time (an ISO time, or an age: `30m`, `2h`, `1d`): tasks by their file time, decisions, bugs and messages by their own times, and the goals as they are now when the board changed. `misses` says what it cannot see. |
 
 `<session>` is a session id, a unique id prefix of 4 or more characters, or a session's name (the
@@ -363,7 +377,8 @@ meet half a file: run the command again.
 | `codex_marker` | `## Codex review` | The PRs tab shows the `### ` line of the newest review whose text starts with this. |
 | `idle_nudge_minutes` | `10` | How long a session sits idle with open tasks before the board tells it to go on. `0` turns it off. |
 | `coordinator_changes` | `false` | On: the board applies the board CLI's change requests, on every session's board. Off: it refuses them by receipt. Reading with the CLI works either way. |
-| `decisions_in_full` | `10` | How many of the decisions you decided last the definition gives Claude in full. The 40 before them go as one line each and are read with `search_decisions`; older ones are counted. `0` sends none in full. |
+| `decisions_in_full` | `3` | How many of the decisions you decided last the definition always tells Claude: in full while they fit in its size, else in short. The earlier ones go in short while they fit; the rest are counted and read with `search_decisions`. `0` tells none in full. |
+| `timings` | `false` | On: once a minute the board writes how often its hooks and polls ran, how long they took and how big its notes to Claude and its board file were, to `timings/<session id>.json` (`board timings` prints them). Only fixed labels, counts, milliseconds and sizes: no text of the board or the conversation. |
 
 ## Files
 
@@ -376,6 +391,8 @@ meet half a file: run the command again.
 - Board CLI: beside the board files, `requests/<session id>/` (the CLI's requests, waiting),
   `receipts/<session id>/` (the board's answers, kept, so a request id never runs twice) and
   `presence/<session id>.json` (the board's version and whether it takes changes, written every minute).
+- Timings (option `timings`): `timings/<session id>.json`, one file per session, written whole every
+  minute, so it keeps its size.
 
 ## Limits
 
@@ -389,8 +406,12 @@ Fixed values in the code (`hooks/register.tsx`, `hooks/messages.ts`); change the
 | Message text kept | the first 500 characters; the whole message stays in the conversation |
 | PR status read | every 3 min while the PRs tab shows, when the tab opens, and on Refresh; merged and closed PRs are not read again |
 | Decision log | one per session; the log is the record; the decided list is paged to what fits the pane |
-| Decisions told to Claude in full | the 10 decided last (option `decisions_in_full`) |
-| Decisions told to Claude as one line | the 40 decided before those, each by its id, date and first 100 characters; older ones as a count |
+| Size of the definition | about 7,000 characters (the 0.11.0 target of 1,500 to 2,000 tokens); what must hold is told past it |
+| Decisions always told | the 3 decided last (option `decisions_in_full`), in full while they fit |
+| A decision in short | the first 100 characters of its question, 120 of its answer, 160 of your words |
+| A question to you, in the definition | the first 200 characters, with all its options |
+| A decided question, in its change note | the first 200 characters; the answer and your words whole |
+| An open finding that is not high | its id, severity and the first 90 characters of its title, while there is room; else counted |
 | A send with no answer, told to Claude | for 24 hours, by its first 160 characters; the Messages tab keeps it |
 | Project log | one per repository; only pinned decisions go to Claude, the rest through search |
 | Idle nudge | after 10 minutes idle with open tasks (option `idle_nudge_minutes`), once per set of open tasks |
@@ -401,6 +422,13 @@ Fixed values in the code (`hooks/register.tsx`, `hooks/messages.ts`); change the
 
 ## Known limits
 
+- A session that ran an earlier board keeps the larger definition it was sent until its next
+  compaction or start: the update does not send it again (that would add one more definition to
+  each session).
+- What the definition does not list, Claude reads only when it searches for it: a decision or a
+  finding it does not look up is one it does not see.
+- The timings are the board's own work as its module sees it (its calls to the engine included),
+  not the time Claude Code takes to process the notes.
 - Board CLI: Reply on a coordinator's message in the Messages tab does not reach the coordinator.
   `changes` sees only what carries a time (see its `misses`). A moved task is marked completed in its
   source session, so a bug made into that task closes there as fixed. One session open in two

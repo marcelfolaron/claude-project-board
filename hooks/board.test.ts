@@ -1,11 +1,17 @@
 import { expect, test } from 'claude-code/testing'
 
-import type { Decision, MessageEntry, TaskRow } from '../types'
+import type { Decision, Finding, MessageEntry, TaskRow } from '../types'
 import {
   addChange,
+  BLOCKER_QUESTION_KEPT,
+  BRIEF_KEPT,
+  CLOSE_FINDING_LINE,
   DECISIONS_IN_FULL,
-  DECISIONS_LISTED,
+  DEFINITION_BUDGET,
+  decisionBrief,
   definitionText,
+  FINDING_TITLE_KEPT,
+  SEARCH_FINDINGS_LINE,
   GOAL_RULES_VERSION,
   goalsRule,
   isRuleTellingOld,
@@ -136,55 +142,130 @@ const decided = (n: number, question = `Question ${n}?`): Decision => ({
   movedTo: '',
 })
 
-test('the definition gives the newest decisions in full and the earlier ones by id and first words', async () => {
-  const decisions = [decided(1, `${'long '.repeat(40)}question?`), decided(2), decided(3), decided(4)]
-  const text = definitionText({ ...EMPTY_BOARD, decisions }, [], [], '', [], { decisionsInFull: 2 })
-  expect(text).toContain('- 2 earlier decisions, each by its id, date and first words. mcp__project-board__search_decisions with the id gives one in full')
-  // The first 100 characters of the first line, then the mark that it was cut.
-  expect(text).toContain(`  - d1 (2026-12-01): ${'long '.repeat(20)}…`)
-  expect(text).not.toContain(`${'long '.repeat(21)}`)
-  expect(text).toContain('  - d2 (2026-12-01): Question 2?')
-  expect(text).not.toContain('answer 2')
-  expect(text).toContain('- d3 (2026-12-01): Question 3? → answer 3')
-  expect(text).toContain('- d4 (2026-12-01): Question 4? → answer 4')
+test('the definition keeps to its budget: the newest decisions always, in full while they fit, earlier ones in short while they fit, the rest counted', async () => {
+  const long = `${'long '.repeat(60)}question?`
+  const decisions = [decided(1, long), decided(2), decided(3), decided(4)]
+  // Room for all: the newest DECISIONS_IN_FULL in full, the earlier one in short (its question cut at BRIEF_KEPT.question).
+  const text = definitionText({ ...EMPTY_BOARD, decisions }, [])
+  expect(text).toContain(
+    '- 4 decisions in the log; the newest are below. Search the log by words (mcp__project-board__search_decisions) before you ask the person to decide something, and before you act where they may have decided; search by an id (d12) gives that decision in full, with its options.',
+  )
+  expect(text).toContain(`- d1 (2026-12-01): ${long.slice(0, BRIEF_KEPT.question)}… → answer 1`)
+  expect(text).not.toContain(long)
+  expect(text).toContain('- d2 (2026-12-01): Question 2? → answer 2\n- d3 (2026-12-01): Question 3? → answer 3\n- d4 (2026-12-01): Question 4? → answer 4')
+  expect(DECISIONS_IN_FULL).toBe(3)
 
-  // The count not given: DECISIONS_IN_FULL of them in full.
-  const many = Array.from({ length: DECISIONS_IN_FULL + 1 }, (_, n) => decided(n + 1))
-  const byDefault = definitionText({ ...EMPTY_BOARD, decisions: many }, [])
-  expect(byDefault).toContain('- 1 earlier decision, each by its id')
-  expect(byDefault).toContain('  - d1 (2026-12-01): Question 1?')
-  expect(byDefault).not.toContain('answer 1\n')
-  expect(byDefault).toContain(`- d${DECISIONS_IN_FULL + 1} (2026-12-01): Question ${DECISIONS_IN_FULL + 1}? → answer ${DECISIONS_IN_FULL + 1}`)
+  // Asked for 4 in full, with room: the long one goes whole too.
+  expect(definitionText({ ...EMPTY_BOARD, decisions }, [], [], '', [], { decisionsInFull: 4 })).toContain(`- d1 (2026-12-01): ${long} → answer 1`)
 
-  // As many as the log holds, or more: every one in full, and no list of earlier ones.
-  const few = definitionText({ ...EMPTY_BOARD, decisions: [decided(1), decided(2)] }, [], [], '', [], { decisionsInFull: 2 })
-  expect(few).not.toContain('earlier decision')
-  expect(few).toContain('- d1 (2026-12-01): Question 1? → answer 1')
+  // No room at all: the newest decisionsInFull are still told, in short; the others only counted.
+  const tight = definitionText({ ...EMPTY_BOARD, decisions: [decided(1), decided(2, long), decided(3)] }, [], [], '', [], { decisionsInFull: 2, budget: 0 })
+  expect(tight).toContain(`- d2 (2026-12-01): ${long.slice(0, BRIEF_KEPT.question)}… → answer 2`)
+  expect(tight).toContain('- d3 (2026-12-01): Question 3? → answer 3')
+  expect(tight).not.toContain('- d1 (')
+  expect(tight).toContain('- 3 decisions in the log; the newest are below.')
 
-  // 0: none in full.
-  const none = definitionText({ ...EMPTY_BOARD, decisions: [decided(1), decided(2)] }, [], [], '', [], { decisionsInFull: 0 })
-  expect(none).toContain('- 2 earlier decisions')
-  expect(none).not.toContain('→ answer')
+  // Once one newest decision goes in short, the older ones do too, even when one would fit whole.
+  const mixed = [decided(1, 'x'.repeat(150)), decided(2, long), decided(3)]
+  const room = definitionText({ ...EMPTY_BOARD, decisions: mixed }, [], [], '', [], { decisionsInFull: 3, budget: 0 }).length + 60
+  const shortAfter = definitionText({ ...EMPTY_BOARD, decisions: mixed }, [], [], '', [], { decisionsInFull: 3, budget: room })
+  expect(shortAfter).toContain(`- d2 (2026-12-01): ${long.slice(0, BRIEF_KEPT.question)}…`)
+  expect(shortAfter).toContain(`- d1 (2026-12-01): ${'x'.repeat(BRIEF_KEPT.question)}… → answer 1`)
+  // With the room for it, d1 alone would go whole.
+  expect(definitionText({ ...EMPTY_BOARD, decisions: [decided(1, 'x'.repeat(150))] }, [], [], '', [], { decisionsInFull: 3, budget: room })).toContain(`${'x'.repeat(150)} → answer 1`)
 
-  // More than the list holds: the oldest are counted, not listed, and the
-  // definition says to search the log for them.
-  const log = Array.from({ length: 2 + DECISIONS_LISTED + 3 }, (_, n) => decided(n + 1))
-  const long = definitionText({ ...EMPTY_BOARD, decisions: log }, [], [], '', [], { decisionsInFull: 2 })
-  expect(long).toContain('- 3 older decisions are in the log only. Search it by words (mcp__project-board__search_decisions) before you ask')
-  expect(long).toContain(`- ${DECISIONS_LISTED} earlier decisions, each by its id`)
-  expect(long).not.toContain('  - d3 (')
-  expect(long).toContain('  - d4 (2026-12-01): Question 4?')
-  expect(long).toContain(`  - d${DECISIONS_LISTED + 3} (`)
-  expect(long).toContain(`- d${DECISIONS_LISTED + 4} (2026-12-01): Question ${DECISIONS_LISTED + 4}? → answer ${DECISIONS_LISTED + 4}`)
-  const oneOlder = definitionText({ ...EMPTY_BOARD, decisions: log.slice(0, DECISIONS_LISTED + 1) }, [], [], '', [], { decisionsInFull: 0 })
-  expect(oneOlder).toContain('- 1 older decision is in the log only.')
+  // 0 in full: none is always told; the newest go in short while they fit.
+  const none = definitionText({ ...EMPTY_BOARD, decisions: [decided(1, long), decided(2)] }, [], [], '', [], { decisionsInFull: 0 })
+  expect(none).toContain(`- d1 (2026-12-01): ${long.slice(0, BRIEF_KEPT.question)}…`)
+  expect(none).not.toContain(long)
+
+  // A long log stays inside the budget: the newest listed in date order, the rest counted.
+  const log = Array.from({ length: 300 }, (_, n) => ({ ...decided(n + 1, `${'why '.repeat(200)}${n + 1}?`), decidedAt: `2026-12-01T00:${String(Math.floor((n + 1) / 60)).padStart(2, '0')}:${String((n + 1) % 60).padStart(2, '0')}Z` }))
+  const big = definitionText({ ...EMPTY_BOARD, name: 'N', decisions: log }, [])
+  expect(big.length).toBeLessThanOrEqual(DEFINITION_BUDGET)
+  expect(big).toContain('- 300 decisions in the log; the newest are below.')
+  expect(big).toContain('- d300 (')
+  expect(big).not.toContain('- d1 (')
+  const ids = [...big.matchAll(/^- d(\d+) \(/gm)].map(m => Number(m[1]))
+  expect(ids).toEqual([...ids].sort((a, b) => a - b))
+
+  // Every decision in full: no line about searching the log, as the log holds nothing more.
+  const whole = definitionText({ ...EMPTY_BOARD, decisions: [decided(1), decided(2)] }, [])
+  expect(whole).toContain("The person's decisions in this session (their decision log, the record; follow them, and ask before going against one):\n- d1 (2026-12-01): Question 1? → answer 1\n- d2 (2026-12-01): Question 2? → answer 2")
+  expect(whole).not.toContain('decisions in the log')
 
   // A decision decided last is among the newest, wherever it stands in the log.
   const late = [{ ...decided(1), decidedAt: '2026-12-02T00:00:00Z' }, decided(2), decided(3)]
-  const lateText = definitionText({ ...EMPTY_BOARD, decisions: late }, [], [], '', [], { decisionsInFull: 1 })
+  const lateText = definitionText({ ...EMPTY_BOARD, decisions: late }, [], [], '', [], { decisionsInFull: 1, budget: 0 })
   expect(lateText).toContain('- d1 (2026-12-02): Question 1? → answer 1')
-  expect(lateText).toContain('  - d3 (2026-12-01): Question 3?')
-  expect(lateText).not.toContain('answer 3')
+  expect(lateText).not.toContain('- d3 (')
+})
+
+const finding = (n: number, severity: Finding['severity'], title = `Finding ${n}`): Finding => ({
+  id: `f${n}`,
+  title,
+  detail: `detail ${n}`,
+  location: `a.ts:${n}`,
+  severity,
+  status: 'open',
+  taskId: null,
+  by: 'claude',
+  at: '2026-12-01T00:00:00.000Z',
+  closedBy: '',
+  closeNote: '',
+  closedAt: '',
+})
+
+test('open findings: the high ones in full, the others newest first while they fit, the rest counted by severity, with the search and the close', async () => {
+  const findings = [finding(1, 'high', 'Leak'), finding(2, 'medium', `${'slow '.repeat(40)}path`), finding(3, 'low'), finding(4, 'medium'), { ...finding(5, 'high'), status: 'fixed' as const }]
+  const all = definitionText({ ...EMPTY_BOARD, findings }, [])
+  expect(all).toContain('- open finding f1 (high): Leak at a.ts:1')
+  expect(all).toContain(`- open finding f2 (medium): ${'slow '.repeat(40).trim().replace(/\s+/g, ' ').slice(0, FINDING_TITLE_KEPT)}…\n- open finding f3 (low): Finding 3\n- open finding f4 (medium): Finding 4`)
+  expect(all).not.toContain('f5')
+  expect(all).not.toContain('not listed here')
+  expect(all).toContain(`${SEARCH_FINDINGS_LINE}\n${CLOSE_FINDING_LINE}`)
+
+  // No room: the high one still in full; the others counted by severity.
+  const tight = definitionText({ ...EMPTY_BOARD, findings }, [], [], '', [], { budget: 0 })
+  expect(tight).toContain('- open finding f1 (high): Leak at a.ts:1')
+  expect(tight).not.toContain('- open finding f4')
+  expect(tight).toContain('- 3 more open findings (2 medium, 1 low), not listed here.')
+  expect(tight).toContain(SEARCH_FINDINGS_LINE)
+
+  // Room for one line: the newest is listed, the two before it counted.
+  const base = definitionText({ ...EMPTY_BOARD, findings }, [], [], '', [], { budget: 0 }).length
+  const one = definitionText({ ...EMPTY_BOARD, findings }, [], [], '', [], { budget: base + 1 + '- open finding f4 (medium): Finding 4\n'.length })
+  expect(one).toContain('- open finding f4 (medium): Finding 4\n- 2 more open findings (1 medium, 1 low), not listed here.')
+  expect(one).not.toContain('- open finding f3')
+
+  // None open: no line about findings at all.
+  expect(definitionText({ ...EMPTY_BOARD, name: 'N', findings: [findings[4] as Finding] }, [])).not.toContain('search_findings')
+})
+
+test('what must stay is told past the budget: background, goals and their rules, pins, waits, questions to the person, unconfirmed decisions', async () => {
+  const goals = [{ id: 'g1', text: 'Ship', isDone: false }]
+  const question = `${'Which way? '.repeat(40)}end`
+  const asked: Decision = { ...decided(7, question), status: 'open', answer: '', decidedAt: '', options: [{ label: 'A', effect: 'a way' }, { label: 'B', effect: '' }] }
+  const recorded: Decision = { ...decided(8, question), by: 'claude', isConfirmed: false }
+  const pins = [{ id: 'p1', line: 'p1: Shared? → Yes' }]
+  const text = definitionText({ ...EMPTY_BOARD, name: 'N', background: 'B'.repeat(9000), goals, decisions: [asked, recorded] }, [], pins, 'repo', [], { budget: 0 })
+  expect(text).toContain('B'.repeat(9000))
+  expect(text).toContain(`- [ ] g1: Ship\nPrimary goal (the first goal not done): g1\n${goalsRule(false)}\n${GOAL_TAG_RULE}`)
+  expect(text).toContain('- p1: Shared? → Yes')
+  const cut = question.replace(/\s+/g, ' ')
+  expect(text).toContain(`- decision d7 waits for the person: ${cut.slice(0, BLOCKER_QUESTION_KEPT)}… (options: A; B)`)
+  expect(text).toContain(`- decision d8, recorded by Claude, not yet confirmed by the person: ${cut.slice(0, BRIEF_KEPT.question)}… → answer 8`)
+  expect(text).not.toContain(question)
+})
+
+test('decisionBrief cuts each part to what it keeps, marks the cut, and keeps a whole part as it is', async () => {
+  const d: Decision = { ...decided(1, 'Q\nsecond line'), answer: 'A'.repeat(130), words: 'my\nwords' }
+  expect(decisionBrief(d, BRIEF_KEPT)).toEqual({ text: `Q second line → ${'A'.repeat(BRIEF_KEPT.answer)}…. Their words: "my words"`, isCut: true })
+  expect(decisionBrief(d, { question: Infinity, answer: Infinity, words: Infinity }, true)).toEqual({ text: `"Q\\nsecond line" → "${'A'.repeat(130)}". Their words: "my\\nwords"`, isCut: false })
+  // Words the same as the answer are not said twice; a decision without a question is its answer.
+  expect(decisionBrief({ ...decided(2, ''), words: 'answer 2' }, BRIEF_KEPT, true)).toEqual({ text: '"answer 2"', isCut: false })
+  expect(decisionBrief({ ...decided(3), words: 'w'.repeat(200) }, BRIEF_KEPT).isCut).toBe(true)
+  expect(decisionBrief(decided(4, 'q'.repeat(BRIEF_KEPT.question)), BRIEF_KEPT).isCut).toBe(false)
 })
 
 test('a send with no answer is told for 24 hours, by its first 160 characters', async () => {
@@ -220,13 +301,13 @@ test('the first goal not done is the primary goal and the next one the secondary
   ]
   const text = definitionText({ ...EMPTY_BOARD, goals }, [])
   expect(text).toContain(
-    '- [x] g1: S2 from the local file\n- [ ] g2: API manager\n- [ ] g3: Full-text checks\nPrimary goal (the first goal not done): g2: API manager\nSecondary goal (the next goal not done; its tasks while every open task of the primary waits): g3: Full-text checks\n',
+    '- [x] g1: S2 from the local file\n- [ ] g2: API manager\n- [ ] g3: Full-text checks\nPrimary goal (the first goal not done): g2\nSecondary goal (the next goal not done; its tasks while every open task of the primary waits): g3\n',
   )
   expect(text).toContain(`${goalsRule(true)}\n${GOAL_TAG_RULE}\n`)
   expect(goalsRule(true)).toContain(SECONDARY_RULE)
   // One open goal: no secondary line, and the rule has no secondary part.
   const one = definitionText({ ...EMPTY_BOARD, goals: goals.map(g => (g.id === 'g3' ? { ...g, isDone: true } : g)) }, [])
-  expect(one).toContain('Primary goal (the first goal not done): g2: API manager\n')
+  expect(one).toContain('Primary goal (the first goal not done): g2\n')
   expect(one).not.toContain('Secondary goal')
   expect(one).toContain(`${goalsRule(false)}\n${GOAL_TAG_RULE}\n`)
   expect(goalsRule(false)).not.toContain('secondary')
