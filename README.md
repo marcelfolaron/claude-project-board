@@ -60,7 +60,11 @@ them when a session starts, so restart a running session after the change.
 
 - `CLAUDE_CODE_ENABLE_TODO_TOOLS`: Claude Code 2.1.233 and later leaves the task tools out on Opus 4.8,
   Sonnet 5, Fable 5 and newer models unless it is set. Without them Claude makes no tasks and the Tasks
-  tab stays empty.
+  tab stays empty. The board sees it: when the model has no `TaskCreate`, the Tasks tab says so, and its
+  **Turn on** button adds the variable to the session's `settings.json` (it changes only that key, and
+  writes nothing to a file that is not plain JSON). Claude Code 2.1.337 and later load the tools within
+  seconds; 2.1.332 at its next start. A task the pane, a bug or the board CLI adds meanwhile is refused
+  with that reason.
 - `tui`: the pane docks beside the transcript only in the fullscreen interface.
 
 To run your own changes, install from a local clone instead: `claude plugin marketplace add

@@ -14,7 +14,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
-import type { AgentDetail, AgentEntry, BoardFile, Decision, Finding, MessageEntry, PendingChange, Peer, PlanText, PrEntry, ProjectDecision, ProjectLog, TaskRow, TaskStatus, TurnState, View } from '../types'
+import type { AgentDetail, AgentEntry, BoardFile, Decision, Finding, MessageEntry, PendingChange, Peer, PlanText, PrEntry, ProjectDecision, ProjectLog, TaskRow, TaskStatus, TaskTools, TurnState, View } from '../types'
 import {
   EMPTY_BOARD,
   INITIAL_VIEW,
@@ -73,6 +73,7 @@ import {
   withNote,
 } from './requests'
 import type { Receipt, Request } from './requests'
+import { TASK_TOOLS_OFF, hasTaskTools, settingsWithTaskTools } from './tasktools'
 
 const PANE = 'project-board'
 const TITLE = 'Board'
@@ -87,6 +88,10 @@ const PR_REFRESH_MS = 180_000
 // The board CLI's request folder is read every 3 s, as quick as a pane change
 // reaches Claude; the CLI waits for the receipt.
 const REQUEST_POLL_MS = 3000
+// After the Turn on button sets the variable, the board reads the tools again:
+// Claude Code 2.1.337 and later had them within 3 s (measured on 2.1.337 and
+// 2.1.346); 2.1.332 loads them only at its next start.
+const TASK_TOOLS_RECHECK_MS = 4000
 // The presence file (board version, whether coordinator changes are on) is
 // written at start and every minute; the CLI takes one 3 min old as stale.
 const PRESENCE_MS = 60_000
@@ -112,6 +117,8 @@ const agentDetailAtom = atom({ plugin: 'project-board', key: 'agentDetail' } as 
 const projectLogAtom = atom({ plugin: 'project-board', key: 'projectLog' } as const, null as ProjectLog | null, { shape: 'project-log-1' })
 const paneWantedAtom = atom({ plugin: 'project-board', key: 'paneWanted' } as const, false, { shape: 'pane-wanted-1' })
 const turnStateAtom = atom({ plugin: 'project-board', key: 'turnState' } as const, 'unknown' as TurnState, { shape: 'turn-state-1' })
+const NO_TASK_TOOLS_READ: TaskTools = { state: 'unknown', path: '', reason: '' }
+const taskToolsAtom = atom({ plugin: 'project-board', key: 'taskTools' } as const, NO_TASK_TOOLS_READ, { shape: 'task-tools-1' })
 const rowsSeenAtom = atom({ plugin: 'project-board', key: 'rowsSeen' } as const, null as string | null, { shape: 'rows-seen-1' })
 const pendingAtom = atom({ plugin: 'project-board', key: 'pending' } as const, [] as PendingChange[], {
   shape: 'pending-1',
@@ -166,6 +173,7 @@ async function where($: EngineInterface) {
     home,
     boardFile: `${configDir}/plugins/data/project-board/${sessionId}.json`,
     tasksDir: `${configDir}/tasks/${sessionId}`,
+    settingsFile: `${configDir}/settings.json`,
     plansDir: `${configDir}/plans`,
   }
 }
@@ -552,6 +560,10 @@ async function addTask($: EngineInterface, subject: string): Promise<void> {
   if (subject.trim() === '') return
   // While a goal is open, a task the person adds with no tag is the primary goal's.
   const text = paneSubject(subject, (await read($, boardAtom)).goals, 'primary')
+  if (await isTaskToolsOff($)) {
+    await showNotice($, TASK_TOOLS_OFF)
+    return
+  }
   const ran = await $.tool.call({ tool: 'TaskCreate', subject: text, description: '' })
   if (!(await settled($, ran, 'Adding the task'))) return
   drafts.delete('add-task')
@@ -838,6 +850,10 @@ async function findingToTask($: EngineInterface, id: string): Promise<void> {
   const task = findingTask(f)
   // A finding is work outside the goals: while a goal is open, its task is filed under [no-goal].
   const subject = paneSubject(task.subject, (await read($, boardAtom)).goals, 'no-goal')
+  if (await isTaskToolsOff($)) {
+    await showNotice($, TASK_TOOLS_OFF)
+    return
+  }
   const ran = await $.tool.call({ tool: 'TaskCreate', subject, description: task.description })
   if (!(await settled($, ran, 'Making the task'))) return
   const taskId = (ran.result as { task?: { id?: string } } | undefined)?.task?.id ?? null
@@ -1494,6 +1510,7 @@ async function applyRequest($: EngineInterface, request: Request): Promise<Recei
       const subject = taggedSubject(request.subject, request.goal, goals)
       if (typeof subject !== 'string') return refused(subject.refusal)
       const description = request.from ? withNote(request.description, movedInNote(request.from, at)) : request.description
+      if (await isTaskToolsOff($)) return refused(TASK_TOOLS_OFF)
       const ran = await $.tool.call({ tool: 'TaskCreate', subject, description })
       const failure = callFailure(ran)
       if (failure !== null) return receiptFor($, request.id, request.kind, failure.status, `TaskCreate: ${failure.reason}`)
@@ -1586,6 +1603,79 @@ async function wakeForCoordinator($: EngineInterface): Promise<boolean> {
 // in this process": the terminal a session left for the background still
 // reloads the mod). Nothing else works there either, so the board waits, and
 // the next turn or client attach tries again. True once the board runs.
+// Whether the model has the task tools; null when the list could not be read.
+async function readToolNames($: EngineInterface): Promise<boolean | null> {
+  try {
+    return hasTaskTools((await $.tool.list()).map(tool => tool.name))
+  } catch {
+    return null
+  }
+}
+
+// Read at the board's start and at each turn until the tools are there. A
+// state the button set (checking, restart, manual) stays until they come.
+async function readTaskTools($: EngineInterface): Promise<void> {
+  const held = await read($, taskToolsAtom)
+  if (held.state === 'on') return
+  const has = await readToolNames($)
+  if (has === null) return
+  const { settingsFile } = await where($)
+  if (has) await update($, taskToolsAtom, () => ({ state: 'on', path: settingsFile, reason: '' }))
+  else if (held.state === 'unknown') await update($, taskToolsAtom, () => ({ state: 'off', path: settingsFile, reason: '' }))
+}
+
+// True only when the board read that the tools are missing: an unread list
+// lets the call go, and the engine answers it.
+async function isTaskToolsOff($: EngineInterface): Promise<boolean> {
+  const { state } = await read($, taskToolsAtom)
+  return state !== 'on' && state !== 'unknown'
+}
+
+// The Turn on button: sets the variable in the session's settings.json, then
+// reads the tools again. It writes nothing to a file it cannot read as a JSON
+// object, and nothing when the variable is set already.
+async function turnOnTaskTools($: EngineInterface): Promise<void> {
+  const { settingsFile } = await where($)
+  const set = (state: TaskTools['state'], reason = '') => update($, taskToolsAtom, () => ({ state, path: settingsFile, reason }))
+  let text: string | null
+  try {
+    text = (await $.fs.exists(settingsFile)) ? String(await $.fs.read(settingsFile)) : null
+  } catch (error) {
+    await set('manual', `the board could not read it (${errorText(error)})`)
+    return
+  }
+  const next = settingsWithTaskTools(text)
+  if ('refusal' in next) {
+    await set('manual', next.refusal)
+    return
+  }
+  if ('text' in next) {
+    try {
+      await $.fs.write(settingsFile, next.text)
+    } catch (error) {
+      await set('manual', `the board could not write it (${errorText(error)})`)
+      return
+    }
+    if (String(await $.fs.read(settingsFile)) !== next.text) {
+      await set('manual', 'the file changed while the board wrote it')
+      return
+    }
+  }
+  await set('checking')
+  $.clock.after(TASK_TOOLS_RECHECK_MS, () => run($, recheckTaskTools($), 'Reading the task tools'))
+}
+
+async function recheckTaskTools($: EngineInterface): Promise<void> {
+  const { settingsFile } = await where($)
+  if (!(await readToolNames($))) {
+    await update($, taskToolsAtom, () => ({ state: 'restart', path: settingsFile, reason: '' }))
+    return
+  }
+  await update($, taskToolsAtom, () => ({ state: 'on', path: settingsFile, reason: '' }))
+  await $.ui.toast('The task tools are on.')
+  await queueChange($, { key: 'task-tools', text: 'the person turned on the task tools: TaskCreate, TaskUpdate, TaskList and TaskGet are there now' })
+}
+
 async function startBoard($: EngineInterface): Promise<boolean> {
   if (!isCommandRegistered) {
     try {
@@ -1613,6 +1703,7 @@ async function startBoard($: EngineInterface): Promise<boolean> {
   } catch (error) {
     await showNotice($, `Loading the board failed: ${errorText(error)}`)
   }
+  await readTaskTools($)
   if ((await read($, pendingAtom)).length > 0) scheduleFlush($)
   try {
     await recoverApplying($)
@@ -1805,6 +1896,7 @@ export const register: Register = (on, options) => {
       } catch (error) {
         await showNotice($, `Sending the board to Claude failed: ${errorText(error)}`)
       }
+      await readTaskTools($)
     }
     return next(e)
   }).catch(($, e, next) => next(e))
@@ -1889,6 +1981,7 @@ export const register: Register = (on, options) => {
       deleteTask: id => run($, deleteTask($, id), 'Deleting the task'),
       cancelDelete: () => run($, update($, viewAtom, v => ({ ...v, confirmDelete: null })), 'Keeping the task'),
       toggleDone: () => run($, update($, viewAtom, v => ({ ...v, showDone: !v.showDone })), 'Showing done tasks'),
+      turnOnTaskTools: () => run($, turnOnTaskTools($), 'Turning on the task tools'),
       setName: name => run($, setName($, name), 'Saving the name'),
       setBackground: text => run($, setBackground($, text), 'Saving the background'),
       addGoal: text => run($, addGoal($, text), 'Adding the goal'),
@@ -1963,6 +2056,7 @@ export const register: Register = (on, options) => {
       planText: await read($, planTextAtom),
       agentDetail: await read($, agentDetailAtom),
       projectLog: await read($, projectLogAtom),
+      taskTools: await read($, taskToolsAtom),
     }
     return boardPane(E, model, act)
   })

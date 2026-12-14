@@ -3,6 +3,20 @@
 
 export type TaskStatus = 'pending' | 'in_progress' | 'completed'
 
+// Whether the model has the task tools (TaskCreate in `$.tool.list()`), and what
+// the Tasks tab's Turn on button did.
+export type TaskTools = {
+  // unknown: not read yet, or the read failed (no notice); on; off; checking:
+  // the button set the variable and the board reads the tools again; restart:
+  // the variable is set and the tools are still missing; manual: the board
+  // could not set it.
+  state: 'unknown' | 'on' | 'off' | 'checking' | 'restart' | 'manual'
+  // The settings file the button writes.
+  path: string
+  // Why the board could not write it (manual).
+  reason: string
+}
+
 // One task as the engine keeps it in <configDir>/tasks/<sessionId>/<id>.json.
 export type TaskRow = {
   id: string
@@ -300,6 +314,8 @@ declare module 'claude-code' {
       paneWanted: Shaped<boolean>
       // What the main loop is doing; kept here so a reload mid-turn keeps it.
       turnState: Shaped<TurnState>
+      // Whether the model has the task tools.
+      taskTools: Shaped<TaskTools>
     }
   }
 }
