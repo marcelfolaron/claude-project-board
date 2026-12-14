@@ -1949,26 +1949,26 @@ export const register: Register = (on, options) => {
       }
     }
     if (e.agentId === undefined && (await startBoard($))) {
-      const turnStart = clockNow()
-      try {
-        await restorePane($)
-      } catch (error) {
-        await showNotice($, `Opening the board again failed: ${errorText(error)}`)
-      }
-      let wereRowsDropped = false
-      try {
-        wereRowsDropped = await timed('scan', () => scanRows($))
-        await refreshPlan($)
-      } catch (error) {
-        await showNotice($, `Reading the messages failed: ${errorText(error)}`)
-      }
-      try {
-        await timed('sync', () => syncAtTurnStart($, wereRowsDropped))
-      } catch (error) {
-        await showNotice($, `Sending the board to Claude failed: ${errorText(error)}`)
-      }
-      await readTaskTools($)
-      noteTiming('turn.start', clockNow() - turnStart)
+      await timed('turn.start', async () => {
+        try {
+          await restorePane($)
+        } catch (error) {
+          await showNotice($, `Opening the board again failed: ${errorText(error)}`)
+        }
+        let wereRowsDropped = false
+        try {
+          wereRowsDropped = await timed('scan', () => scanRows($))
+          await refreshPlan($)
+        } catch (error) {
+          await showNotice($, `Reading the messages failed: ${errorText(error)}`)
+        }
+        try {
+          await timed('sync', () => syncAtTurnStart($, wereRowsDropped))
+        } catch (error) {
+          await showNotice($, `Sending the board to Claude failed: ${errorText(error)}`)
+        }
+        await readTaskTools($)
+      })
     }
     return next(e)
   }).catch(($, e, next) => next(e))
