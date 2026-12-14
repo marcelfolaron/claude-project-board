@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { appendDecisions, decisionInput, decisionResultLine, decisionsFromRows, pageOf, searchDecisions } from './decisions'
+import { appendDecisions, decisionInput, decisionResultLine, decisionsFromRows, holdsEveryWord, isIdQuery, pageOf, searchDecisions } from './decisions'
 
 const asked = {
   role: 'assistant' as const,
@@ -89,4 +89,33 @@ test('search: every word, any case, over question, answer, words and options; ea
   expect(decisionResultLine(log[1]!)).toContain('[decided, not yet confirmed by the person; recorded by Claude;')
   expect(decisionResultLine(log[2]!)).toContain('[open, waits for the person;')
   expect(decisionResultLine(log[3]!)).toContain('[withdrawn, no longer stands;')
+})
+
+test('a search by id gives the options with what each does and the recommendation; a search by words does not', async () => {
+  const d = {
+    id: 'd4',
+    sourceId: '',
+    question: 'Release?',
+    options: [
+      { label: 'Now', effect: 'merge and tag' },
+      { label: 'Wait', effect: '' },
+    ],
+    recommendation: 'Now',
+    status: 'decided' as const,
+    answer: 'Now',
+    words: '',
+    by: 'question' as const,
+    isConfirmed: true,
+    at: '2026-12-01T00:00:00.000Z',
+    decidedAt: '2026-12-01T00:00:00.000Z',
+    movedTo: '',
+  }
+  expect(decisionResultLine(d)).toBe("- d4 [decided; the person's answer to a question; 2026-12-01] Release? → Now")
+  expect(decisionResultLine(d, true)).toBe("- d4 [decided; the person's answer to a question; 2026-12-01] Release? → Now\n  Options:\n  - Now: merge and tag\n  - Wait\n  Recommended: Now")
+  expect(decisionResultLine({ ...d, options: [], recommendation: '' }, true)).toBe(decisionResultLine(d))
+  expect(isIdQuery(' D4 ')).toBe(true)
+  expect(isIdQuery('d4 release')).toBe(false)
+  expect(holdsEveryWord('Merge AND tag', 'tag merge')).toBe(true)
+  expect(holdsEveryWord('Merge', 'merge tag')).toBe(false)
+  expect(holdsEveryWord('Merge', '  ')).toBe(false)
 })

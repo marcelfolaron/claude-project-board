@@ -1,6 +1,7 @@
 // Pure rules of the Bugs tab: findings noted for later, by Claude through the
 // note_finding tool or by the person.
 import type { Finding, Severity, TaskRow } from '../types'
+import { holdsEveryWord } from './decisions'
 
 export const SEVERITY_OPTIONS: readonly { value: Severity; label: string }[] = [
   { value: 'high', label: 'High' },
@@ -118,3 +119,47 @@ export const CLOSE_FINDING_SPEC = {
     required: ['id', 'outcome', 'note'],
   },
 } as const
+
+// Claude's search of the Bugs tab: the definition lists the high findings and
+// as many others as its size leaves room for, and counts the rest.
+export const SEARCH_FINDINGS_SPEC = {
+  name: 'search_findings',
+  title: 'Search findings',
+  // Deferred: its schema costs nothing until it is loaded; the definition
+  // names it wherever it counts findings it does not list.
+  isDeferred: true,
+  whenToUse: 'To read the findings the board counts or names only by title, and before you note a finding that may be noted already.',
+  searchHint: 'search find bug finding project board',
+  description:
+    "Searches the findings on this session's project board (the Bugs tab: bugs and problems noted to fix later): open, made a task, fixed or not a bug. Every word of the query must appear in its id, severity, status, title, detail or place; a query that is one id (f12) gives that finding in full, with its detail. Each result says its status and severity.",
+  inputSchema: {
+    type: 'object',
+    properties: { query: { type: 'string', description: 'Words the finding holds, such as "open high timeout", or one id, such as "f12".' } },
+    required: ['query'],
+  },
+} as const
+
+const STATUS_WORDS: Record<Finding['status'], string> = { open: 'open', tasked: 'made a task', fixed: 'fixed', dismissed: 'not a bug' }
+
+// Whether a query is one finding id: f12.
+export const isFindingId = (query: string): boolean => /^f\d+$/i.test(query.trim())
+
+// The findings that hold every word of the query, in the order noted; a query
+// that is one id finds that finding and no other.
+export function searchFindings(findings: readonly Finding[], query: string): Finding[] {
+  if (isFindingId(query)) return findings.filter(f => f.id.toLowerCase() === query.trim().toLowerCase())
+  return findings.filter(f => holdsEveryWord([f.id, f.severity, f.status, STATUS_WORDS[f.status], f.title, f.detail, f.location, f.closeNote].join('\n'), query))
+}
+
+// One search result as Claude reads it. `isFull` (a search by its id) adds
+// the detail, the task it became and why it closed.
+export function findingResultLine(f: Finding, isFull = false): string {
+  const line = `- ${f.id} [${STATUS_WORDS[f.status]}; ${f.severity}; noted ${f.at.slice(0, 10)} by ${f.by === 'person' ? 'the person' : 'Claude'}] ${f.title}${f.location !== '' ? ` at ${f.location}` : ''}`
+  if (!isFull) return line
+  return [
+    line,
+    ...(f.detail !== '' ? [`  Detail: ${f.detail}`] : []),
+    ...(f.taskId !== null ? [`  Task: #${f.taskId}`] : []),
+    ...(f.closeNote !== '' ? [`  Closed ${f.closedAt.slice(0, 10)} by ${f.closedBy === 'person' ? 'the person' : f.closedBy === 'task' ? 'its task' : 'Claude'}: ${f.closeNote}`] : []),
+  ].join('\n')
+}

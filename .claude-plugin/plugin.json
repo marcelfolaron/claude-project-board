@@ -1,6 +1,6 @@
 {
   "name": "project-board",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "A sidebar pane for the session: every task (edit, reorder, add, delete), a project definition Claude reads again after each compaction, messages with other sessions, the session's PRs, findings for later, and its decision log",
   "author": {
     "name": "Marcel Folaron"
@@ -33,11 +33,17 @@
       "description": "On: a coordinator outside the sessions (cli/board) may add, edit, move, tick and delete goals, add, edit, delete and move tasks, and send instructions, on every session's board. Each change is told to Claude as the coordinator's, never as yours. Off: the board refuses such requests. Reading boards with the CLI works either way.",
       "default": false
     },
+    "timings": {
+      "type": "boolean",
+      "title": "Record the board's timings and sizes",
+      "description": "On: once a minute the board writes how often its hooks and polls ran, how long they took, and how big its notes to Claude and its board file were, to timings/<session>.json in its data folder (board timings prints them). Counts, milliseconds and sizes only: no text of the board or the conversation.",
+      "default": false
+    },
     "decisions_in_full": {
       "type": "number",
       "title": "Decisions told to Claude in full",
-      "description": "After each compaction the board tells Claude the session's decisions again. This many of the ones decided last go in full; the 40 before them go as one line each (id, date, first words) that Claude reads with search_decisions; older ones are counted. 0 sends none in full.",
-      "default": 10,
+      "description": "After each compaction the board tells Claude the session's decisions again, in about 7,000 characters with the rest of the board. This many of the ones decided last are always told: in full while they fit, else in short (question and answer cut; search_decisions gives them whole). The earlier ones go in short while they fit; the rest are counted. 0 tells none in full.",
+      "default": 3,
       "min": 0
     }
   }

@@ -1415,31 +1415,96 @@ test('a confirm sends its note at once and starts no turn in an idle session', a
   await ui.unmount()
 })
 
-test('the definition gives decisions_in_full decisions in full, the earlier ones by id; a search by id gives one in full', { options: { decisions_in_full: 1 } }, async ($, on) => {
+test('the definition gives decisions_in_full decisions in full, the earlier ones in short; a search by id gives one in full, with its options', { options: { decisions_in_full: 1 } }, async ($, on) => {
   const at = '2026-12-01T01:00:00.000Z'
-  const decisions = [1, 2, 3].map(n => ({ id: `d${n}`, sourceId: '', question: `Question ${n}?`, options: [], recommendation: '', status: 'decided', answer: `answer ${n}`, words: '', by: 'person', isConfirmed: true, at, decidedAt: `2026-12-01T01:00:0${n}.000Z` }))
-  const box = engine(on, TASK_LIST, JSON.stringify(board({ name: 'N', decisions })))
+  const long = `${'why '.repeat(50)}end?`
+  const decisions = [1, 2, 3].map(n => ({ id: `d${n}`, sourceId: '', question: n === 1 ? long : `Question ${n}?`, options: n === 1 ? [{ label: 'answer 1', effect: 'does one' }] : [], recommendation: '', status: 'decided', answer: `answer ${n}`, words: '', by: 'person', isConfirmed: true, at, decidedAt: `2026-12-01T01:00:0${n}.000Z` }))
+  const box = engine(on, TASK_LIST, JSON.stringify(board({ name: 'N', decisions: decisions.map(d => ({ ...d, question: d.id === 'd3' ? long : d.question })) })))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: false })
   await $.turn.start({ text: 'hi', turnId: 't0' })
   const told = box.rows().join('\n')
-  expect(told).toContain('- 2 earlier decisions, each by its id, date and first words.')
-  expect(told).toContain('  - d1 (2026-12-01): Question 1?')
-  expect(told).toContain('  - d2 (2026-12-01): Question 2?')
-  expect(told).not.toContain('answer 1')
-  expect(told).not.toContain('answer 2')
-  expect(told).toContain('- d3 (2026-12-01): Question 3? → answer 3')
+  expect(told).toContain('- 3 decisions in the log; the newest are below.')
+  expect(told).toContain(`- d1 (2026-12-01): ${long.slice(0, 100)}… → answer 1`)
+  expect(told).toContain('- d2 (2026-12-01): Question 2? → answer 2')
+  expect(told).toContain(`- d3 (2026-12-01): ${long} → answer 3`)
 
   const search = $.tool.run as unknown as (input: Record<string, unknown>) => Promise<{ result?: string }>
   const found = await search({ tool: 'mcp__project-board__search_decisions', tool_use_id: 's1', query: 'd1' })
   expect(found.result).toContain('1 decision holds "d1":')
-  expect(found.result).toContain('Question 1? → answer 1')
+  expect(found.result).toContain(`${long} → answer 1\n  Options:\n  - answer 1: does one`)
   expect(found.result).not.toContain('Question 2?')
+  // A search by words gives the line alone.
+  const byWords = await search({ tool: 'mcp__project-board__search_decisions', tool_use_id: 's2', query: 'answer 1' })
+  expect(byWords.result).not.toContain('Options:')
 })
 
+test('a decided note cuts a long question, keeps the answer and the words whole, and says where the rest is', async ($, on) => {
+  const box = engine(on, TASK_LIST)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const logDecision = $.tool.run as unknown as (input: Record<string, unknown>) => Promise<unknown>
+  const long = `${'Context of the choice. '.repeat(20)}Which one?`
+  await logDecision({ tool: 'mcp__project-board__log_decision', tool_use_id: 'l1', question: long, options: [{ label: 'The first one', effect: 'x' }, { label: 'B' }] })
+  const words = `${'my reasons '.repeat(30)}done`
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-decisions' })
+  await ui.press({ key: 'decision-d1' })
+  await ui.input({ key: 'decision-words-d1', text: words, kind: 'change' })
+  await ui.press({ key: 'decision-pick-0' })
+  const note = box.rows().find(row => row.includes('the person decided d1')) ?? ''
+  expect(note).toContain(`the person decided d1: "${long.slice(0, 200)}…" → "The first one". Their words: "${words}" (search_decisions with d1 gives the question in full)`)
+  expect(note).not.toContain(long)
+  await ui.unmount()
+})
 
+test('search_findings: words over every field, an id in full, deferred; an empty query is refused', async ($, on) => {
+  const at = '2026-12-01T01:00:00.000Z'
+  const findings = [
+    { id: 'f1', title: 'Leak in the poll', detail: 'grows by 1 MB an hour', location: 'a.ts:3', severity: 'high', status: 'open', taskId: null, by: 'claude', at, closedBy: '', closeNote: '', closedAt: '' },
+    { id: 'f2', title: 'Old poll bug', detail: '', location: '', severity: 'low', status: 'fixed', taskId: null, by: 'person', at, closedBy: 'claude', closeNote: 'PR #4', closedAt: at },
+  ]
+  engine(on, TASK_LIST, JSON.stringify(board({ findings })))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const search = $.tool.run as unknown as (input: Record<string, unknown>) => Promise<unknown>
+  expect(await search({ tool: 'mcp__project-board__search_findings', tool_use_id: 's1', query: 'poll' })).toEqual({
+    result: '2 findings hold "poll":\n- f1 [open; high; noted 2026-12-01 by Claude] Leak in the poll at a.ts:3\n- f2 [fixed; low; noted 2026-12-01 by the person] Old poll bug',
+  })
+  expect(await search({ tool: 'mcp__project-board__search_findings', tool_use_id: 's2', query: 'f1' })).toEqual({
+    result: '1 finding holds "f1":\n- f1 [open; high; noted 2026-12-01 by Claude] Leak in the poll at a.ts:3\n  Detail: grows by 1 MB an hour',
+  })
+  expect(await search({ tool: 'mcp__project-board__search_findings', tool_use_id: 's3', query: 'deploy' })).toEqual({ result: 'No finding on this session\'s board holds every word of "deploy".' })
+  expect(await search({ tool: 'mcp__project-board__search_findings', tool_use_id: 's4', query: ' ' })).toEqual({ deny: 'Give the words to search for, or the id of a finding (f12).' })
+})
 
+const TIMINGS = `${CONFIG}/plugins/data/project-board/timings/${SID}.json`
 
+test('with the timings option on, the board writes its sums once a minute: labels, counts, ms and sizes, no text', { options: { timings: true } }, async ($, on) => {
+  const decisions = [{ id: 'd1', sourceId: '', question: 'Secret plan?', options: [], recommendation: '', status: 'decided', answer: 'Hidden answer', words: '', by: 'person', isConfirmed: true, at: '2026-12-01T01:00:00.000Z', decidedAt: '2026-12-01T01:00:00.000Z' }]
+  const box = engine(on, TASK_LIST, JSON.stringify(board({ name: 'Private name', decisions })))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: false })
+  await $.turn.start({ text: 'hi', turnId: 't0' })
+  await box.clock.advance(60_000)
+  const text = box.files.get(TIMINGS) ?? ''
+  const file = JSON.parse(text) as { sessionId: string; boardVersion: string; ops: Record<string, { n: number; ms: number; size: number; maxSize: number }> }
+  expect(file.sessionId).toBe(SID)
+  expect(file.boardVersion).toBe(BOARD_VERSION)
+  const definition = box.definitionRows().map(row => row.message.content.map(b => String((b as { text?: string }).text)).join(''))
+  expect(file.ops['note.definition']).toMatchObject({ n: 1, size: definition[0]?.length })
+  expect(file.ops['note.tools']?.n).toBe(1)
+  for (const label of ['turn.start', 'scan', 'sync', 'board.write', 'requests.poll', 'tasks.poll']) expect(file.ops[label]?.n ?? 0).toBeGreaterThan(0)
+  expect(file.ops['board.write']?.maxSize).toBeGreaterThan(0)
+  // Counts, times and sizes only: nothing of the board's or the conversation's text.
+  for (const secret of ['Private name', 'Secret plan', 'Hidden answer', 'hi']) expect(text.includes(secret)).toBe(false)
+  expect(Object.keys(file).sort()).toEqual(['at', 'boardVersion', 'ops', 'sessionId', 'since'])
+})
 
+test('with the timings option off (the default), no timings file is written', async ($, on) => {
+  const box = engine(on, TASK_LIST, JSON.stringify(board({ name: 'N' })))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: false })
+  await $.turn.start({ text: 'hi', turnId: 't0' })
+  await box.clock.advance(120_000)
+  expect(box.files.has(TIMINGS)).toBe(false)
+  expect(box.writes.some(([path]) => path.includes('/timings/'))).toBe(false)
+})
 
 test("search_decisions answers from the session's log; an empty query is refused", async ($, on) => {
   const at = '2026-12-01T10:00:00.000Z'

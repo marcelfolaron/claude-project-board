@@ -18,8 +18,11 @@ import type { AgentDetail, AgentEntry, BoardFile, Decision, Finding, MessageEntr
 import {
   EMPTY_BOARD,
   INITIAL_VIEW,
+  BRIEF_KEPT,
+  CHANGE_QUESTION_KEPT,
   DECISIONS_IN_FULL,
   DELETE_REFUSAL,
+  decisionBrief,
   firstLine,
   mergeNote,
   addChange,
@@ -45,10 +48,10 @@ import {
 import type { Move } from './board'
 import { agentCall, agentsFromRows, fromLive, isLive, isWorking, lostAgentsText, mergeAgents } from './agents'
 import type { LiveAgent } from './agents'
-import { LOG_DECISION_SPEC, SEARCH_DECISIONS_SPEC, appendDecisions, decisionInput, decisionResultLine, decisionsFromRows, isStanding, projectResultLine, searchDecisions } from './decisions'
+import { LOG_DECISION_SPEC, SEARCH_DECISIONS_SPEC, appendDecisions, decisionInput, decisionResultLine, decisionsFromRows, isIdQuery, isStanding, projectResultLine, searchDecisions } from './decisions'
 import { asVersionedRead, fromSessionDecision, newProjectId, parsePinsTold, parseProjectLog, pinChangeText, pinRows, projectEntry, repoName } from './project'
 import type { PinRow } from './project'
-import { CLOSE_FINDING_SPEC, NOTE_FINDING_SPEC, closeInput, closedByTasks, closedFinding, findingInput, findingTask, isClosed, isSeverity, newFindingId, reopenedFinding } from './findings'
+import { CLOSE_FINDING_SPEC, NOTE_FINDING_SPEC, SEARCH_FINDINGS_SPEC, closeInput, closedByTasks, closedFinding, findingInput, findingResultLine, findingTask, isClosed, isFindingId, isSeverity, newFindingId, reopenedFinding, searchFindings } from './findings'
 import { ADD_GOAL_SPEC, addGoalResult, createRefusal, goalInput, paneSubject, primaryGoal, sameGoal, secondaryStartNote, updateRefusal } from './goals'
 import { clip, messagesFromRows, peersFromListing, replyTarget } from './messages'
 import type { RowLike } from './messages'
@@ -57,6 +60,8 @@ import type { PaneActions } from './pane'
 import { expandHome, lineChanges, planFromRows } from './plan'
 import { DEFAULT_CODEX_MARKER, MERGE_VIEW_FIELDS, PR_VIEW_FIELDS, applyPrView, isOpenPr, mergeTargets, mergedSince, newPr, prTarget, prsFromRows } from './prs'
 import { STATUS_LABEL, folderSignature, isClaudeDelete, isTaskFileName, parseTaskFile, sameRows } from './tasks'
+import { addTiming, timingsFileText } from './timings'
+import type { TimingLabel, Timings } from './timings'
 import {
   BOARD_VERSION,
   COORDINATOR_OFF,
@@ -103,7 +108,38 @@ const NOTE_FINDING_TOOL = /^mcp__project-board__note_finding$/
 const CLOSE_FINDING_TOOL = /^mcp__project-board__close_finding$/
 const LOG_DECISION_TOOL = /^mcp__project-board__log_decision$/
 const SEARCH_DECISIONS_TOOL = /^mcp__project-board__search_decisions$/
+const SEARCH_FINDINGS_TOOL = /^mcp__project-board__search_findings$/
 const ADD_GOAL_TOOL = /^mcp__project-board__add_goal$/
+
+// The optional timings (option `timings`, off by default): sums per label,
+// written once a minute with the presence file while the option is on.
+let timingsOn = false
+let timings: Timings = {}
+let timingsSince = ''
+let isTimingsChanged = false
+
+const clockNow = (): number => (typeof performance !== 'undefined' ? performance.now() : Date.now())
+
+function noteTiming(label: TimingLabel, ms: number, size = 0): void {
+  if (!timingsOn) return
+  timings = addTiming(timings, label, ms, size)
+  isTimingsChanged = true
+}
+
+// Runs `work`; while the option is on, adds to `label` how long it took and,
+// with `sizeOf`, how big its result was.
+async function timed<T>(label: TimingLabel, work: () => Promise<T>, sizeOf?: (result: T) => number): Promise<T> {
+  if (!timingsOn) return work()
+  const start = clockNow()
+  let size = 0
+  try {
+    const result = await work()
+    size = sizeOf?.(result) ?? 0
+    return result
+  } finally {
+    noteTiming(label, clockNow() - start, size)
+  }
+}
 
 // A shape tag changes with every change of the value's form, so a value stored
 // by an earlier load is declined, never read in the new form.
@@ -226,7 +262,8 @@ async function changeBoard($: EngineInterface, change: (board: BoardFile) => Boa
 async function writeBoardFile($: EngineInterface): Promise<void> {
   const { boardFile } = await where($)
   const board = await read($, boardAtom)
-  await $.fs.write(boardFile, `${JSON.stringify(board, null, 2)}\n`)
+  const text = `${JSON.stringify(board, null, 2)}\n`
+  await timed('board.write', () => $.fs.write(boardFile, text), () => text.length)
 }
 
 // Reads the task folder again when a file in it changed (or when forced) and
@@ -297,6 +334,14 @@ async function pollTasks($: EngineInterface): Promise<void> {
 
 // Whether the row that carried the definition is still in the conversation:
 // `after` answers deny for a row a compaction dropped (and for none at all).
+// Every note the board adds to the conversation goes through here, so the
+// timings count its size by kind.
+async function appendNote($: EngineInterface, label: TimingLabel, text: string): Promise<{ uuid?: string; deny?: string }> {
+  const sent = (await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } })) as { uuid?: string; deny?: string }
+  if (sent.deny === undefined) noteTiming(label, 0, text.length)
+  return sent
+}
+
 async function definitionIsLive($: EngineInterface, board: BoardFile): Promise<boolean> {
   if (board.definitionRow === null) return false
   // Measured 2026-12-01: 13 ms for 503 rows, so it runs at every main turn.
@@ -364,9 +409,7 @@ async function sendDefinition($: EngineInterface, board: BoardFile, pins: readon
   const now = new Set((pins ?? []).map(p => p.id))
   const unpinned = pins === null ? [] : parsePinsTold(board.pinsTold).filter(p => !now.has(p.id))
   const told = { now: new Date(await $.clock.now()).toISOString(), decisionsInFull }
-  const sent = (await $.session.append({
-    message: { type: 'user', content: [{ type: 'text', text: definitionText(board, tasks, pins ?? [], repo, unpinned, told) }] },
-  })) as { uuid?: string; deny?: string }
+  const sent = await appendNote($, 'note.definition', definitionText(board, tasks, pins ?? [], repo, unpinned, told))
   if (sent.deny !== undefined || sent.uuid === undefined) {
     await showNotice($, `Claude was not sent the board: ${sent.deny ?? 'the append answered no row id'}`)
     return false
@@ -463,7 +506,7 @@ async function sendPinChanges($: EngineInterface, pins: readonly PinRow[]): Prom
   const { repo } = await whereProject($)
   const text = pinChangeText(repo, parsePinsTold(board.pinsTold), pins)
   if (text !== null) {
-    const sent = (await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } })) as { deny?: string }
+    const sent = await appendNote($, 'note.pins', text)
     if (sent.deny !== undefined) {
       await showNotice($, `Claude was not sent the pinned decisions: ${sent.deny}`)
       return
@@ -492,9 +535,7 @@ async function flushNow($: EngineInterface): Promise<void> {
     toSend = changes.filter(c => !c.key.startsWith('board:'))
   }
   if (toSend.length > 0) {
-    const sent = (await $.session.append({
-      message: { type: 'user', content: [{ type: 'text', text: deltaText(toSend) }] },
-    })) as { deny?: string }
+    const sent = await appendNote($, 'note.change', deltaText(toSend))
     if (sent.deny !== undefined) {
       await showNotice($, `Claude was not sent the board change: ${sent.deny}`)
       return
@@ -527,7 +568,7 @@ function syncAtTurnStart($: EngineInterface, wereRowsDropped: boolean): Promise<
 
 async function syncNow($: EngineInterface, wereRowsDropped: boolean): Promise<void> {
   if (!(await read($, boardAtom)).isToolsNoteSent) {
-    const sent = (await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: TOOLS_NOTE }] } })) as { deny?: string }
+    const sent = await appendNote($, 'note.tools', TOOLS_NOTE)
     if (sent.deny === undefined) await changeBoard($, b => ({ ...b, isToolsNoteSent: true }))
   }
   if ((await read($, pendingAtom)).length > 0) {
@@ -734,7 +775,7 @@ async function readPrs($: EngineInterface, urls: readonly string[]): Promise<voi
 async function appendMergeNote($: EngineInterface, prs: readonly { number: number; title: string }[]): Promise<void> {
   const text = await mergeNoteNow($, prs, false)
   if (text === null) return
-  const sent = (await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } })) as { deny?: string }
+  const sent = await appendNote($, 'note.merge', text)
   if (sent.deny !== undefined) await showNotice($, `The board's merge note was refused: ${sent.deny}`)
 }
 
@@ -904,7 +945,16 @@ async function changeDecision($: EngineInterface, id: string, change: (d: Decisi
   return board.decisions.find(d => d.id === id)
 }
 
-const decisionText = (d: Decision): string => (d.question !== '' ? `${quote(d.question)} → ${quote(d.answer)}` : quote(d.answer))
+// A decided decision in a change note: the question cut to
+// CHANGE_QUESTION_KEPT, the answer and the person's words whole (measured
+// 2026-12-14: the questions were 258,743 of the 268,687 characters of the 326
+// decided notes of 3 days); search_decisions with its id gives the rest.
+const decidedText = (d: Decision): string => {
+  const { text, isCut } = decisionBrief(d, { question: CHANGE_QUESTION_KEPT, answer: Infinity, words: Infinity }, true)
+  return isCut ? `${text} (search_decisions with ${d.id} gives the question in full)` : text
+}
+// A decision in a note that changes nothing for the work (a confirm, a withdraw): its short form.
+const shortDecisionText = (d: Decision): string => decisionBrief(d, BRIEF_KEPT, true).text
 
 // The person writes a decision straight into the log.
 async function addDecision($: EngineInterface, text: string): Promise<void> {
@@ -927,8 +977,7 @@ async function decide($: EngineInterface, id: string, answer: string, words: str
   const d = await changeDecision($, id, x => ({ ...x, status: 'decided', answer: text, words: words.trim(), isConfirmed: true, decidedAt }))
   if (!d) return
   await update($, viewAtom, v => ({ ...v, decisionId: null }))
-  const said = d.words !== '' && d.words !== d.answer ? `. Their words: ${quote(d.words)}` : ''
-  await decisionChanged($, id, { key: `decision:${id}`, text: `the person decided ${id}: ${decisionText(d)}${said}` })
+  await decisionChanged($, id, { key: `decision:${id}`, text: `the person decided ${id}: ${decidedText(d)}` })
 }
 
 // A confirm changes nothing for the work: Claude recorded the answer from the
@@ -938,7 +987,7 @@ async function decide($: EngineInterface, id: string, answer: string, words: str
 async function confirmDecision($: EngineInterface, id: string): Promise<void> {
   const d = await changeDecision($, id, x => ({ ...x, isConfirmed: true }))
   if (!d) return
-  await queueChange($, { key: `decision:${id}`, text: `the person confirmed decision ${id}: ${decisionText(d)}` })
+  await queueChange($, { key: `decision:${id}`, text: `the person confirmed decision ${id}: ${shortDecisionText(d)}` })
   await flushChanges($)
 }
 
@@ -951,7 +1000,7 @@ async function reopenDecision($: EngineInterface, id: string): Promise<void> {
 async function withdrawDecision($: EngineInterface, id: string): Promise<void> {
   await update($, viewAtom, v => ({ ...v, decisionId: null }))
   const d = await changeDecision($, id, x => ({ ...x, status: 'withdrawn' }))
-  if (d) await decisionChanged($, id, { key: `decision:${id}`, text: `the person withdrew decision ${id}: ${decisionText(d)}; it no longer stands` })
+  if (d) await decisionChanged($, id, { key: `decision:${id}`, text: `the person withdrew decision ${id}: ${shortDecisionText(d)}; it no longer stands` })
 }
 
 // Reads the plan file into the state the pane draws; a file that cannot be
@@ -1352,7 +1401,7 @@ async function restarted($: EngineInterface): Promise<void> {
   const lostIds = new Set(lost.map(agent => agent.id))
   await changeBoard($, b => ({ ...b, nudgedFor: '', agents: b.agents.map(agent => (lostIds.has(agent.id) ? { ...agent, status: 'ended' } : agent)) }))
   if (lost.length === 0) return
-  const sent = (await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: lostAgentsText(lost) }] } })) as { deny?: string }
+  const sent = await appendNote($, 'note.agents', lostAgentsText(lost))
   if (sent.deny !== undefined) await showNotice($, `Claude was not told which subagents the restart ended: ${sent.deny}`)
 }
 
@@ -1374,7 +1423,9 @@ async function nudgeIfIdle($: EngineInterface): Promise<void> {
   const board = await read($, boardAtom)
   if (signature === '' || signature === board.nudgedFor) return
   await changeBoard($, b => ({ ...b, nudgedFor: signature }))
-  await $.prompt.submit({ text: nudgeText(idleNudgeMinutes, tasks, board.order, board.goals) })
+  const nudge = nudgeText(idleNudgeMinutes, tasks, board.order, board.goals)
+  await $.prompt.submit({ text: nudge })
+  noteTiming('note.nudge', 0, nudge.length)
 }
 
 // The board CLI's requests (hooks/requests.ts). A coordinator outside the
@@ -1390,13 +1441,18 @@ async function requestPaths($: EngineInterface) {
     requests: `${folder}/requests/${sessionId}`,
     receipts: `${folder}/receipts/${sessionId}`,
     presence: `${folder}/presence/${sessionId}.json`,
+    timingsFile: `${folder}/timings/${sessionId}.json`,
   }
 }
 
 async function writePresence($: EngineInterface): Promise<void> {
-  const { sessionId, presence } = await requestPaths($)
+  const { sessionId, presence, timingsFile } = await requestPaths($)
   const at = new Date(await $.clock.now()).toISOString()
   await $.fs.write(presence, `${JSON.stringify({ sessionId, boardVersion: BOARD_VERSION, coordinatorChanges, at }, null, 2)}\n`)
+  if (timingsOn && isTimingsChanged) {
+    isTimingsChanged = false
+    await $.fs.write(timingsFile, timingsFileText(sessionId, BOARD_VERSION, timingsSince, at, timings))
+  }
 }
 
 async function receiptFor($: EngineInterface, requestId: string, kind: string, status: Receipt['status'], reason: string, extra: Partial<Receipt> = {}): Promise<Receipt> {
@@ -1685,7 +1741,7 @@ async function startBoard($: EngineInterface): Promise<boolean> {
       return false
     }
   }
-  for (const spec of [NOTE_FINDING_SPEC, CLOSE_FINDING_SPEC, LOG_DECISION_SPEC, SEARCH_DECISIONS_SPEC, ADD_GOAL_SPEC]) {
+  for (const spec of [NOTE_FINDING_SPEC, CLOSE_FINDING_SPEC, LOG_DECISION_SPEC, SEARCH_DECISIONS_SPEC, SEARCH_FINDINGS_SPEC, ADD_GOAL_SPEC]) {
     if (registeredTools.has(spec.name)) continue
     try {
       await $.tool.register(spec)
@@ -1711,8 +1767,8 @@ async function startBoard($: EngineInterface): Promise<boolean> {
   } catch (error) {
     await showNotice($, `Starting the board CLI requests failed: ${errorText(error)}`)
   }
-  $.clock.every(REQUEST_POLL_MS, () => run($, readRequests($), 'Reading the board CLI requests'))
-  $.clock.every(PRESENCE_MS, () => run($, writePresence($), 'Writing the board presence file'))
+  $.clock.every(REQUEST_POLL_MS, () => run($, timed('requests.poll', () => readRequests($)), 'Reading the board CLI requests'))
+  $.clock.every(PRESENCE_MS, () => run($, timed('presence', () => writePresence($)), 'Writing the board presence file'))
   if (isNewProcess) {
     isNewProcess = false
     try {
@@ -1722,10 +1778,10 @@ async function startBoard($: EngineInterface): Promise<boolean> {
     }
   }
   $.clock.every(TASK_POLL_MS, () => {
-    void pollTasks($)
+    void timed('tasks.poll', () => pollTasks($))
   })
   $.clock.every(PR_REFRESH_MS, () => {
-    void readShownPrs($)
+    void timed('prs.refresh', () => readShownPrs($))
   })
   // A reload while the main loop is idle waits again from the reload.
   await armIdleNudge($)
@@ -1759,6 +1815,8 @@ export const register: Register = (on, options) => {
   const inFull = (options as Record<string, unknown>).decisions_in_full
   decisionsInFull = typeof inFull === 'number' && Number.isFinite(inFull) && inFull >= 0 ? inFull : DECISIONS_IN_FULL
   coordinatorChanges = (options as Record<string, unknown>).coordinator_changes === true
+  timingsOn = (options as Record<string, unknown>).timings === true
+  if (timingsOn && timingsSince === '') timingsSince = new Date().toISOString()
 
   // Claude's note_finding: the finding goes on the board; Claude is told its id.
   on('tool.run', { tool: NOTE_FINDING_TOOL }, async ($, e) => {
@@ -1821,10 +1879,21 @@ export const register: Register = (on, options) => {
     const lines: string[] = []
     if (found.length + inProject.length === 0) lines.push(`No decision in this session's log or the project log of ${project.repo} holds every word of ${JSON.stringify(query)}.`)
     else lines.push(`${found.length + inProject.length} decision${found.length + inProject.length === 1 ? ' holds' : 's hold'} ${JSON.stringify(query)}:`)
-    lines.push(...found.map(decisionResultLine), ...inProject.map(d => projectResultLine(d, project.repo)))
+    lines.push(...found.map(d => decisionResultLine(d, isIdQuery(query))), ...inProject.map(d => projectResultLine(d, project.repo)))
     if (project.error !== '') lines.push(`(${project.error})`)
     return { result: lines.join('\n') }
   }).catch(() => ({ deny: 'The project board could not search the decisions.' }))
+
+  // Claude's search_findings: the findings of the Bugs tab that hold the words,
+  // or the one with the id, in full.
+  on('tool.run', { tool: SEARCH_FINDINGS_TOOL }, async ($, e) => {
+    const query = String((e as unknown as Record<string, unknown>).query ?? '').trim()
+    if (query === '') return { deny: 'Give the words to search for, or the id of a finding (f12).' }
+    const found = searchFindings((await read($, boardAtom)).findings, query)
+    if (found.length === 0) return { result: `No finding on this session's board holds every word of ${JSON.stringify(query)}.` }
+    const isFull = isFindingId(query)
+    return { result: [`${found.length} finding${found.length === 1 ? ' holds' : 's hold'} ${JSON.stringify(query)}:`, ...found.map(f => findingResultLine(f, isFull))].join('\n') }
+  }).catch(() => ({ deny: 'The project board could not search the findings.' }))
 
   // Claude's add_goal: a goal at the end of the list, marked as Claude's. Only
   // the person ticks, moves, edits or deletes goals, so its tasks start only
@@ -1879,6 +1948,7 @@ export const register: Register = (on, options) => {
       }
     }
     if (e.agentId === undefined && (await startBoard($))) {
+      const turnStart = clockNow()
       try {
         await restorePane($)
       } catch (error) {
@@ -1886,17 +1956,18 @@ export const register: Register = (on, options) => {
       }
       let wereRowsDropped = false
       try {
-        wereRowsDropped = await scanRows($)
+        wereRowsDropped = await timed('scan', () => scanRows($))
         await refreshPlan($)
       } catch (error) {
         await showNotice($, `Reading the messages failed: ${errorText(error)}`)
       }
       try {
-        await syncAtTurnStart($, wereRowsDropped)
+        await timed('sync', () => syncAtTurnStart($, wereRowsDropped))
       } catch (error) {
         await showNotice($, `Sending the board to Claude failed: ${errorText(error)}`)
       }
       await readTaskTools($)
+      noteTiming('turn.start', clockNow() - turnStart)
     }
     return next(e)
   }).catch(($, e, next) => next(e))
