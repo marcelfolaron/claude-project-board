@@ -1,9 +1,12 @@
 // The board CLI: reads the board and the tasks of every session on this
 // computer, across the Claude Code accounts that share its plugin data, for an
-// agent or a person outside the sessions. It changes nothing. Every answer is
-// JSON on stdout: `ok: true` with the result, or `ok: false` with `error`.
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
-import { join } from 'node:path'
+// agent or a person outside the sessions such as a coordinator. It changes a
+// board only by asking the board in that session (a request file, answered by
+// a receipt; hooks/requests.ts). Every answer is JSON on stdout: `ok: true`
+// with the result, or `ok: false` with `error` or the request's `status`.
+import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import {
   CHANGES_MISS,
   accountOf,
@@ -20,6 +23,8 @@ import {
   taskView,
 } from '../hooks/coordinator.ts'
 import { isTaskFileName, parseTaskFile } from '../hooks/tasks.ts'
+import { readTag } from '../hooks/goals.ts'
+import { BOARD_VERSION, COORDINATOR_OFF, REQUEST_ID, goalsRevision } from '../hooks/requests.ts'
 
 const USAGE = `Usage: board <command> [options]   (JSON on stdout)
 
@@ -29,9 +34,30 @@ const USAGE = `Usage: board <command> [options]   (JSON on stdout)
   changes --since <time> [<session>]
                                 What changed after <time> (ISO time, or an age: 30m, 2h, 1d)
 
-<session> is a session id, a unique id prefix (4 or more characters) or its name.`
+Changes (the board in that session applies them and answers with a receipt):
 
-const BOOLEAN_FLAGS = new Set(['all', 'help'])
+  goal add <session> <text> [--top]          goal edit <session> <goal> <text>
+  goal move <session> <goal> top|up|down     goal done|undone|delete <session> <goal>
+  task add <session> <subject> [--goal gN|no-goal] [--description D] [--status S] [--owner O]
+  task edit <session> <task> [--subject S] [--goal gN|no-goal] [--description D] [--status S] [--owner O]
+  task delete <session> <task>
+  task transfer --from <session> --task <task> --to <session> [--goal gN|no-goal]
+  message <session> <text>                   An instruction; an idle session starts a turn for it
+  receipt <session> <request-id>             A request's receipt, or that it still waits
+
+  Every change takes --request-id <id> (the same id never runs twice; a transfer
+  run again with its id goes on where it stopped), --wait <seconds> (default 15)
+  and, for a goal change, --if-goals <revision> (from get: refused if the goals changed).
+
+<session> is a session id, a unique id prefix (4 or more characters) or its name.
+Exit codes: 0 done, 1 error or refused, 2 usage, 3 sent but not applied yet (status queued).`
+
+const BOOLEAN_FLAGS = new Set(['all', 'help', 'top'])
+// How long a change waits for the board's receipt by default: the board reads
+// its requests every 3 s.
+const DEFAULT_WAIT_S = 15
+// A board that wrote its presence file within 3 min runs (it writes it every minute).
+const PRESENCE_FRESH_MS = 180_000
 
 class UsageError extends Error {}
 
@@ -145,6 +171,29 @@ function readBoardFile(boardDirs, sessionId) {
   }
 }
 
+const readJson = path => {
+  try {
+    return JSON.parse(readFileSync(path, 'utf8'))
+  } catch {
+    return null
+  }
+}
+
+const olderThan = (version, than) => {
+  const a = String(version).split('.').map(Number)
+  const b = String(than).split('.').map(Number)
+  for (let i = 0; i < 3; i++) if ((a[i] ?? 0) !== (b[i] ?? 0)) return (a[i] ?? 0) < (b[i] ?? 0)
+  return false
+}
+
+// What the board in a session last said of itself: its version and whether it
+// takes changes; null when it never wrote it (a board older than 0.9.0).
+function presenceOf(boardDir, sessionId, now) {
+  const p = readJson(join(boardDir, 'presence', `${sessionId}.json`))
+  if (p === null || typeof p.at !== 'string') return null
+  return { boardVersion: String(p.boardVersion ?? ''), coordinatorChanges: p.coordinatorChanges === true, at: p.at, isFresh: now - Date.parse(p.at) < PRESENCE_FRESH_MS }
+}
+
 function readTasks(dirs, sessionId, board) {
   const folder = realUnique(dirs.map(dir => join(dir, 'tasks', sessionId))).find(isDir)
   if (folder === undefined) return []
@@ -182,13 +231,23 @@ function survey(env) {
   const running = runningSessions(dirs)
   const boardIds = new Set()
   for (const dir of boardDirs) for (const name of list(dir)) if (/^[0-9a-f-]{8,}\.json$/i.test(name)) boardIds.add(name.slice(0, -5))
+  // A board that runs says so in its presence file, also before it wrote a board file.
+  const presenceIds = new Set()
+  for (const dir of boardDirs) for (const name of list(join(dir, 'presence'))) if (/^[0-9a-f-]{8,}\.json$/i.test(name)) presenceIds.add(name.slice(0, -5))
   const boards = new Map()
   const boardOf = sessionId => {
     if (!boards.has(sessionId)) boards.set(sessionId, readBoardFile(boardDirs, sessionId))
     return boards.get(sessionId)
   }
+  // The board folder a session's requests and receipts go to.
+  const boardDirOf = sessionId => {
+    const record = running.get(sessionId)
+    const own = record ? realUnique([join(record.configDir, 'plugins', 'data', 'project-board')])[0] : undefined
+    return own ?? boardDirs.find(dir => existsSync(join(dir, `${sessionId}.json`))) ?? boardDirs[0] ?? join(home, '.claude', 'plugins', 'data', 'project-board')
+  }
   const describe = (sessionId, withTasks = true) => {
     const record = running.get(sessionId)
+    const presence = presenceOf(boardDirOf(sessionId), sessionId, Date.now())
     const read = boardOf(sessionId)
     const board = read.state === 'ok' ? read.board : null
     const tasksDirs = record ? [record.configDir, ...dirs] : dirs
@@ -208,7 +267,10 @@ function survey(env) {
         board: read.state,
         ...(read.state === 'unreadable' || read.state === 'unsupported' ? { boardProblem: read.reason } : {}),
         boardChangedAt: board?.updatedAt || null,
+        boardVersion: presence?.isFresh ? presence.boardVersion : null,
+        coordinatorChanges: presence?.isFresh ? presence.coordinatorChanges : null,
       },
+      presence,
       read,
       board,
       tasks,
@@ -216,7 +278,7 @@ function survey(env) {
     }
   }
   const candidates = () => {
-    const ids = new Set([...running.keys(), ...boardIds])
+    const ids = new Set([...running.keys(), ...boardIds, ...presenceIds])
     return [...ids].map(sessionId => {
       const read = boardOf(sessionId)
       const names = [read.state === 'ok' ? read.board.name : '', running.get(sessionId)?.name ?? ''].filter(n => n.trim() !== '')
@@ -228,7 +290,7 @@ function survey(env) {
     if ('error' in found) throw Object.assign(new Error(found.error), { candidates: found.candidates })
     return found.sessionId
   }
-  return { dirs, boardDirs, running, boardIds, describe, resolve }
+  return { dirs, boardDirs, running, boardIds, describe, resolve, boardDirOf }
 }
 
 const byNewest = (a, b) => String(b.session.boardChangedAt ?? '').localeCompare(String(a.session.boardChangedAt ?? ''))
@@ -255,7 +317,15 @@ const count = b => ({ openQuestions: b.openQuestions.length, toConfirm: b.toConf
 function getCommand(world, positional) {
   if (positional.length !== 1) throw new UsageError('get takes one session.')
   const row = world.describe(world.resolve(positional[0]))
-  return { ok: true, session: row.session, board: row.board, tasks: row.tasks, ...summary(row.board, row.tasks), blockers: blockers(row.board) }
+  return {
+    ok: true,
+    session: row.session,
+    board: row.board,
+    goalsRevision: row.board ? goalsRevision(row.board.goals) : null,
+    tasks: row.tasks,
+    ...summary(row.board, row.tasks),
+    blockers: blockers(row.board),
+  }
 }
 
 function blockersCommand(world, positional) {
@@ -292,6 +362,194 @@ function changesCommand(world, positional, flags, now) {
   return { ok: true, since: new Date(since).toISOString(), misses: CHANGES_MISS, sessions: positional.length === 1 ? rows : rows.filter(changed) }
 }
 
+class RefusedError extends Error {}
+
+const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+
+// Rails, not locks: a session's own shell carries its session id and CLAUDECODE.
+// A session never changes its own board this way (its goals and start rule
+// stay the person's), and a Claude Code shell changes boards only as the
+// coordinator, said with PROJECT_BOARD_COORDINATOR=1.
+function rails(env, sessionId) {
+  if (env.CLAUDE_CODE_SESSION_ID === sessionId) throw new RefusedError('A session does not change its own board through the board CLI; the person changes it in the pane.')
+  if (env.CLAUDECODE && env.PROJECT_BOARD_COORDINATOR !== '1')
+    throw new RefusedError('This runs inside a Claude Code session, and board changes come from the coordinator. If this session is the coordinator, set PROJECT_BOARD_COORDINATOR=1.')
+}
+
+function requestIdOf(flags, room = 0) {
+  const id = flags['request-id'] ?? randomUUID()
+  if (!REQUEST_ID.test(id) || id.length > 80 - room) throw new UsageError(`--request-id is letters, digits, - and _, up to ${80 - room} characters.`)
+  return id
+}
+
+function waitOf(flags) {
+  if (flags.wait === undefined) return DEFAULT_WAIT_S
+  const seconds = Number(flags.wait)
+  if (!Number.isFinite(seconds) || seconds < 0) throw new UsageError('--wait is a number of seconds, 0 or more.')
+  return seconds
+}
+
+// A receipt that answers: not missing, not half written, not `applying`.
+const answerAt = path => {
+  const receipt = readJson(path)
+  return receipt !== null && receipt.status !== 'applying' ? receipt : null
+}
+
+// The request file of an answered request: the board removes it where the
+// engine can; on Claude Code 2.1.332 it cannot, so the CLI does.
+const dropRequestFile = path => rmSync(path, { force: true })
+
+const fromReceipt = (receipt, sessionId, isEarlier) => ({
+  code: receipt.status === 'applied' ? 0 : 1,
+  value: { ok: receipt.status === 'applied', status: receipt.status, requestId: receipt.requestId, sessionId, ...(isEarlier ? { note: 'This request id ran before: this is its receipt.' } : {}), receipt },
+})
+
+// Sends one request to the board in a session and waits for its receipt.
+function send(world, env, sessionId, body, flags, requestId) {
+  rails(env, sessionId)
+  const dir = world.boardDirOf(sessionId)
+  const receiptPath = join(dir, 'receipts', sessionId, `${requestId}.json`)
+  const requestPath = join(dir, 'requests', sessionId, `${requestId}.json`)
+  const earlier = answerAt(receiptPath)
+  if (earlier !== null) {
+    dropRequestFile(requestPath)
+    return fromReceipt(earlier, sessionId, true)
+  }
+  const { session, presence } = world.describe(sessionId, false)
+  if (session.isRunning && presence?.isFresh && !presence.coordinatorChanges) throw new RefusedError(COORDINATOR_OFF)
+  if (!existsSync(requestPath) && readJson(receiptPath) === null) {
+    mkdirSync(dirname(requestPath), { recursive: true })
+    const part = join(dirname(requestPath), `.${requestId}.part`)
+    writeFileSync(part, `${JSON.stringify({ id: requestId, ...body, by: 'coordinator', at: new Date().toISOString() }, null, 2)}\n`)
+    renameSync(part, requestPath)
+  }
+  const deadline = Date.now() + waitOf(flags) * 1000
+  for (;;) {
+    const receipt = answerAt(receiptPath)
+    if (receipt !== null) {
+      dropRequestFile(requestPath)
+      return fromReceipt(receipt, sessionId, false)
+    }
+    if (Date.now() >= deadline) break
+    sleep(200)
+  }
+  const why = !session.isRunning
+    ? 'The session is not running: its board applies the request when it starts.'
+    : presence === null || !presence.isFresh
+      ? 'The board in this session did not report: it is older than 0.9.0 or not loaded. It applies the request after /reload-plugins or a restart.'
+      : olderThan(presence.boardVersion, BOARD_VERSION)
+        ? `The board in this session is ${presence.boardVersion}: it applies the request after /reload-plugins.`
+        : readJson(receiptPath)?.status === 'applying'
+          ? 'The board is applying it. Ask again with: board receipt.'
+          : 'The board has not answered yet. Ask again with: board receipt.'
+  return { code: 3, value: { ok: false, status: 'queued', requestId, sessionId, note: why } }
+}
+
+const textOf = (words, what) => {
+  const text = words.join(' ').trim()
+  if (text === '') throw new UsageError(`Give the ${what}.`)
+  return text
+}
+
+function goalCommand(world, env, positional, flags) {
+  const [action, query, ...rest] = positional
+  if (query === undefined) throw new UsageError('goal <add|edit|move|done|undone|delete> <session> …')
+  const sessionId = world.resolve(query)
+  const guard = typeof flags['if-goals'] === 'string' ? { ifGoals: flags['if-goals'] } : {}
+  const [goal, ...words] = rest
+  const needGoal = () => {
+    if (goal === undefined) throw new UsageError(`goal ${action} needs the goal (g2).`)
+    return goal
+  }
+  let body
+  if (action === 'add') body = { kind: 'goal.add', text: textOf(rest, 'goal text'), top: flags.top === true }
+  else if (action === 'edit') body = { kind: 'goal.edit', goal: needGoal(), text: textOf(words, 'goal text') }
+  else if (action === 'move') {
+    if (!['top', 'up', 'down'].includes(words[0] ?? '')) throw new UsageError('goal move <session> <goal> top|up|down')
+    body = { kind: 'goal.move', goal: needGoal(), to: words[0] }
+  }
+  else if (action === 'done' || action === 'undone') body = { kind: 'goal.done', goal: needGoal(), isDone: action === 'done' }
+  else if (action === 'delete') body = { kind: 'goal.delete', goal: needGoal() }
+  else throw new UsageError(`Unknown goal action "${action}".`)
+  return send(world, env, sessionId, { ...body, ...guard }, flags, requestIdOf(flags))
+}
+
+const taskFields = flags => ({
+  ...(typeof flags.description === 'string' ? { description: flags.description } : {}),
+  ...(typeof flags.status === 'string' ? { status: flags.status } : {}),
+  ...(typeof flags.owner === 'string' ? { owner: flags.owner } : {}),
+})
+
+function transfer(world, env, flags) {
+  for (const need of ['from', 'task', 'to']) if (typeof flags[need] !== 'string') throw new UsageError(`task transfer needs --${need}.`)
+  const fromId = world.resolve(flags.from)
+  const toId = world.resolve(flags.to)
+  if (fromId === toId) throw new UsageError('--from and --to name the same session.')
+  rails(env, fromId)
+  rails(env, toId)
+  const id = requestIdOf(flags, 4)
+  const source = world.describe(fromId)
+  const task = source.tasks.find(t => t.id === flags.task)
+  if (task === undefined) throw new Error(`There is no task #${flags.task} in ${source.session.name || fromId}.`)
+  const target = world.describe(toId, false)
+  const add = send(world, env, toId, {
+    kind: 'task.add',
+    subject: readTag(task.subject, source.board?.goals ?? []).rest,
+    goal: typeof flags.goal === 'string' ? flags.goal : '',
+    description: task.description,
+    from: { sessionId: fromId, name: source.session.name, taskId: task.id },
+  }, flags, `${id}-in`)
+  if (add.value.status !== 'applied')
+    return { code: add.code, value: { ok: false, status: add.value.status, requestId: id, step: 'add the task to the target session', target: add.value, note: `Task #${task.id} is unchanged in the source session. Run the same command with --request-id ${id} to go on.` } }
+  const moved = send(world, env, fromId, { kind: 'task.move-out', task: task.id, to: { sessionId: toId, name: target.session.name, taskId: add.value.receipt.task.id } }, flags, `${id}-out`)
+  return {
+    code: moved.code,
+    value: { ok: moved.value.status === 'applied', status: moved.value.status, requestId: id, step: moved.value.status === 'applied' ? 'done' : 'close the task in the source session', target: add.value, source: moved.value },
+  }
+}
+
+function taskCommand(world, env, positional, flags) {
+  const [action, query, ...rest] = positional
+  if (action === 'transfer') return transfer(world, env, flags)
+  if (query === undefined) throw new UsageError('task <add|edit|delete|transfer> <session> …')
+  const sessionId = world.resolve(query)
+  if (action === 'add') {
+    const body = { kind: 'task.add', subject: textOf(rest, 'task subject'), goal: typeof flags.goal === 'string' ? flags.goal : '', ...taskFields(flags) }
+    return send(world, env, sessionId, body, flags, requestIdOf(flags))
+  }
+  const task = rest[0]
+  if (task === undefined) throw new UsageError(`task ${action} needs the task number.`)
+  if (action === 'edit') {
+    const body = { kind: 'task.edit', task, ...(typeof flags.subject === 'string' ? { subject: flags.subject } : {}), ...(typeof flags.goal === 'string' ? { goal: flags.goal } : {}), ...taskFields(flags) }
+    return send(world, env, sessionId, body, flags, requestIdOf(flags))
+  }
+  if (action === 'delete') return send(world, env, sessionId, { kind: 'task.delete', task }, flags, requestIdOf(flags))
+  throw new UsageError(`Unknown task action "${action}".`)
+}
+
+function messageCommand(world, env, positional, flags) {
+  const [query, ...words] = positional
+  if (query === undefined) throw new UsageError('message <session> <text>')
+  return send(world, env, world.resolve(query), { kind: 'message', text: textOf(words, 'message') }, flags, requestIdOf(flags))
+}
+
+function receiptCommand(world, positional) {
+  const [query, requestId] = positional
+  if (requestId === undefined) throw new UsageError('receipt <session> <request-id>')
+  const sessionId = world.resolve(query)
+  const dir = world.boardDirOf(sessionId)
+  const requestPath = join(dir, 'requests', sessionId, `${requestId}.json`)
+  const receipt = answerAt(join(dir, 'receipts', sessionId, `${requestId}.json`))
+  if (receipt !== null) {
+    dropRequestFile(requestPath)
+    return fromReceipt(receipt, sessionId, false)
+  }
+  const applying = readJson(join(dir, 'receipts', sessionId, `${requestId}.json`))?.status === 'applying'
+  if (applying || existsSync(requestPath))
+    return { code: 3, value: { ok: false, status: 'queued', requestId, sessionId, note: applying ? 'The board is applying it.' : 'The board has not answered yet.' } }
+  throw new Error(`No request ${requestId} for this session.`)
+}
+
 export function runBoard(argv, env, now = Date.now()) {
   try {
     const { positional, flags } = parseArgs(argv)
@@ -302,12 +560,22 @@ export function runBoard(argv, env, now = Date.now()) {
     if (command === 'get') return { code: 0, value: getCommand(world, rest) }
     if (command === 'blockers') return { code: 0, value: blockersCommand(world, rest) }
     if (command === 'changes') return { code: 0, value: changesCommand(world, rest, flags, now) }
+    if (command === 'goal') return goalCommand(world, env, rest, flags)
+    if (command === 'task') return taskCommand(world, env, rest, flags)
+    if (command === 'message') return messageCommand(world, env, rest, flags)
+    if (command === 'receipt') return receiptCommand(world, rest)
     throw new UsageError(`Unknown command "${command}".`)
   } catch (error) {
     const isUsage = error instanceof UsageError
     return {
       code: isUsage ? 2 : 1,
-      value: { ok: false, error: String(error?.message ?? error), ...(error?.candidates?.length ? { candidates: error.candidates } : {}), ...(isUsage ? { usage: USAGE } : {}) },
+      value: {
+        ok: false,
+        ...(error instanceof RefusedError ? { status: 'refused' } : {}),
+        error: String(error?.message ?? error),
+        ...(error?.candidates?.length ? { candidates: error.candidates } : {}),
+        ...(isUsage ? { usage: USAGE } : {}),
+      },
     }
   }
 }

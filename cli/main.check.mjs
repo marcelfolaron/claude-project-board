@@ -2,10 +2,15 @@
 // a made-up home folder. Run: node --test cli/main.check.mjs (Node 22.18+).
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { register } from 'node:module'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
+
+// The board's own request reader, to check that what the CLI writes is what the board accepts.
+register('./ts-resolve.mjs', import.meta.url)
+const { parseRequest } = await import('../hooks/requests.ts')
 
 const BOARD_CLI = new URL('./board', import.meta.url).pathname
 const HOME = mkdtempSync(join(tmpdir(), 'board-cli-'))
@@ -53,10 +58,15 @@ write(join(data, `${OLD}.json`), json(board(OLD, { name: 'paper-metadata', goals
 write(join(data, `${BROKEN}.json`), '{"version": 2, "sess')
 write(join(data, `${DEAD}.json`), json(board(DEAD, { name: 'gone-board', goals: [{ id: 'g1', text: 'x', isDone: false }] })))
 
-function board_(...args) {
-  const ran = spawnSync(process.execPath, [BOARD_CLI, ...args], { env: { HOME, PATH: process.env.PATH }, encoding: 'utf8' })
+function boardWith(env, ...args) {
+  const ran = spawnSync(process.execPath, [BOARD_CLI, ...args], { env: { HOME, PATH: process.env.PATH, ...env }, encoding: 'utf8' })
   return { code: ran.status, out: JSON.parse(ran.stdout), err: ran.stderr }
 }
+const board_ = (...args) => boardWith({}, ...args)
+const requestFile = (sid, id) => join(data, 'requests', sid, `${id}.json`)
+const receiptFile = (sid, id) => join(data, 'receipts', sid, `${id}.json`)
+const readJson = path => JSON.parse(readFileSync(path, 'utf8'))
+const withoutAt = ({ at: _at, ...rest }) => rest
 
 test('sessions lists the running sessions only, with account, status and goals; no warning on stderr', () => {
   const { code, out, err } = board_('sessions')
@@ -121,4 +131,120 @@ test('a missing --since, a bad time and an unknown command are usage errors (exi
   const unknown = board_('frob')
   assert.equal(unknown.code, 2)
   assert.match(unknown.out.usage, /^Usage: board/)
+})
+
+test('the board version the CLI expects is the plugin version', () => {
+  const plugin = readJson(new URL('../.claude-plugin/plugin.json', import.meta.url).pathname)
+  const source = readFileSync(new URL('../hooks/requests.ts', import.meta.url).pathname, 'utf8')
+  assert.equal(/export const BOARD_VERSION = '([^']+)'/.exec(source)?.[1], plugin.version)
+})
+
+test('get gives the goals revision a goal change can carry', () => {
+  assert.match(board_('get', 'paper-metadata').out.goalsRevision, /^[0-9a-f]{8}$/)
+})
+
+test('a running board that has written only its presence file can be named by its id', () => {
+  const fresh = 'eeee5555-0000-4000-8000-000000000005'
+  write(join(data, 'presence', `${fresh}.json`), json({ sessionId: fresh, boardVersion: '0.9.0', coordinatorChanges: true, at: new Date().toISOString() }))
+  const { code, out } = board_('get', fresh)
+  rmSync(join(data, 'presence', `${fresh}.json`))
+  assert.equal(code, 0)
+  assert.deepEqual([out.session.sessionId, out.session.board], [fresh, 'none'])
+})
+
+test('a change to a running session whose board did not report is sent and waits (exit 3), as the board reads it', () => {
+  const { code, out } = board_('goal', 'add', 'paper-metadata', 'Captions', 'kept', '--top', '--wait', '0', '--request-id', 'g-add-1')
+  assert.equal(code, 3)
+  assert.equal(out.status, 'queued')
+  assert.match(out.note, /did not report/)
+  assert.deepEqual(withoutAt(readJson(requestFile(RUNNING, 'g-add-1'))), { id: 'g-add-1', kind: 'goal.add', text: 'Captions kept', top: true, by: 'coordinator' })
+})
+
+test('a receipt answers: applying is no answer yet; receipt gives the answer and removes the request file; the same id gives it again without sending', () => {
+  write(receiptFile(RUNNING, 'g-add-1'), json({ requestId: 'g-add-1', sessionId: RUNNING, kind: 'goal.add', status: 'applying', reason: '', changed: [] }))
+  const applying = board_('receipt', 'paper-metadata', 'g-add-1')
+  assert.equal(applying.code, 3)
+  assert.match(applying.out.note, /applying/)
+  write(receiptFile(RUNNING, 'g-add-1'), json({ requestId: 'g-add-1', sessionId: RUNNING, kind: 'goal.add', status: 'applied', reason: '', changed: ['goals now: …'] }))
+  const asked = board_('receipt', 'paper-metadata', 'g-add-1')
+  assert.equal(asked.code, 0)
+  assert.equal(asked.out.ok, true)
+  assert.equal(existsSync(requestFile(RUNNING, 'g-add-1')), false)
+  const again = board_('goal', 'add', 'paper-metadata', 'Captions kept', '--request-id', 'g-add-1')
+  assert.equal(again.code, 0)
+  assert.match(again.out.note, /ran before/)
+  assert.equal(existsSync(requestFile(RUNNING, 'g-add-1')), false)
+  assert.equal(board_('receipt', 'paper-metadata', 'nope').code, 1)
+})
+
+test('a board that reports coordinator changes off refuses at once, and nothing is sent', () => {
+  const presence = join(data, 'presence', `${RUNNING}.json`)
+  write(presence, json({ sessionId: RUNNING, boardVersion: '0.9.0', coordinatorChanges: false, at: new Date().toISOString() }))
+  const { code, out } = board_('message', 'paper-metadata', 'hi', '--request-id', 'm-off')
+  rmSync(presence)
+  assert.equal(code, 1)
+  assert.equal(out.status, 'refused')
+  assert.match(out.error, /Coordinator changes are off/)
+  assert.equal(existsSync(requestFile(RUNNING, 'm-off')), false)
+})
+
+test("rails: a session never changes its own board; a Claude Code shell changes boards only as the coordinator", () => {
+  const own = boardWith({ CLAUDECODE: '1', PROJECT_BOARD_COORDINATOR: '1', CLAUDE_CODE_SESSION_ID: RUNNING }, 'task', 'add', 'paper-metadata', 'x', '--wait', '0')
+  assert.equal(own.code, 1)
+  assert.match(own.out.error, /does not change its own board/)
+  const shell = boardWith({ CLAUDECODE: '1' }, 'task', 'add', 'paper-metadata', 'x', '--wait', '0')
+  assert.equal(shell.code, 1)
+  assert.match(shell.out.error, /PROJECT_BOARD_COORDINATOR=1/)
+  const coordinator = boardWith({ CLAUDECODE: '1', PROJECT_BOARD_COORDINATOR: '1', CLAUDE_CODE_SESSION_ID: 'other' }, 'task', 'add', 'paper-metadata', 'x', '--wait', '0', '--request-id', 't-ok')
+  assert.equal(coordinator.code, 3)
+  assert.equal(existsSync(requestFile(RUNNING, 't-ok')), true)
+})
+
+test('a transfer adds the task to the target first and closes it in the source only after; run again with its id, it goes on', () => {
+  const transfer = () => board_('task', 'transfer', '--from', RUNNING, '--task', '1', '--to', DEAD, '--goal', 'g1', '--request-id', 'tx1', '--wait', '0')
+  const first = transfer()
+  assert.equal(first.code, 3)
+  assert.equal(first.out.step, 'add the task to the target session')
+  assert.match(first.out.target.note, /not running/)
+  assert.deepEqual(withoutAt(readJson(requestFile(DEAD, 'tx1-in'))), {
+    id: 'tx1-in', kind: 'task.add', subject: 'Keep titles', goal: 'g1', description: '', from: { sessionId: RUNNING, name: 'paper-metadata', taskId: '1' }, by: 'coordinator',
+  })
+  assert.equal(existsSync(requestFile(RUNNING, 'tx1-out')), false)
+
+  write(receiptFile(DEAD, 'tx1-in'), json({ requestId: 'tx1-in', sessionId: DEAD, kind: 'task.add', status: 'applied', reason: '', changed: [], task: { id: '7', subject: '[g1] Keep titles', status: 'pending' } }))
+  const second = transfer()
+  assert.equal(second.code, 3)
+  assert.equal(second.out.step, 'close the task in the source session')
+  assert.deepEqual(withoutAt(readJson(requestFile(RUNNING, 'tx1-out'))), { id: 'tx1-out', kind: 'task.move-out', task: '1', to: { sessionId: DEAD, name: 'gone-board', taskId: '7' }, by: 'coordinator' })
+
+  write(receiptFile(RUNNING, 'tx1-out'), json({ requestId: 'tx1-out', sessionId: RUNNING, kind: 'task.move-out', status: 'applied', reason: '', changed: [] }))
+  const third = transfer()
+  assert.equal(third.code, 0)
+  assert.equal(third.out.ok, true)
+  assert.equal(third.out.step, 'done')
+})
+
+test('each change command writes the request the board reads, with every field it was given', () => {
+  const cases = [
+    [['goal', 'edit', 'paper-metadata', 'g2', 'DOI', 'matching', '--if-goals', 'abcd1234'], { kind: 'goal.edit', goal: 'g2', text: 'DOI matching', ifGoals: 'abcd1234' }],
+    [['goal', 'move', 'paper-metadata', 'g2', 'up'], { kind: 'goal.move', goal: 'g2', to: 'up' }],
+    [['goal', 'done', 'paper-metadata', 'g1'], { kind: 'goal.done', goal: 'g1', isDone: true }],
+    [['goal', 'undone', 'paper-metadata', 'g1', '--if-goals', 'ffff0000'], { kind: 'goal.done', goal: 'g1', isDone: false, ifGoals: 'ffff0000' }],
+    [['goal', 'delete', 'paper-metadata', 'g2'], { kind: 'goal.delete', goal: 'g2' }],
+    [['goal', 'add', 'paper-metadata', 'Captions'], { kind: 'goal.add', text: 'Captions', top: false }],
+    [['task', 'add', 'paper-metadata', 'Match', 'DOIs', '--description', 'Steps', '--owner', 'agent-1'], { kind: 'task.add', subject: 'Match DOIs', goal: '', description: 'Steps', owner: 'agent-1' }],
+    [['task', 'edit', 'paper-metadata', '2', '--subject', 'Later', '--goal', 'no-goal', '--description', 'D', '--status', 'completed', '--owner', 'o'], { kind: 'task.edit', task: '2', subject: 'Later', goal: 'no-goal', description: 'D', status: 'completed', owner: 'o' }],
+    [['task', 'delete', 'paper-metadata', '2'], { kind: 'task.delete', task: '2' }],
+    [['message', 'paper-metadata', 'Take', '#80', 'next.'], { kind: 'message', text: 'Take #80 next.' }],
+  ]
+  cases.forEach(([args, expected], n) => {
+    const id = `map-${n}`
+    const { code, out } = board_(...args, '--wait', '0', '--request-id', id)
+    assert.equal(code, 3, `${args.join(' ')}: ${JSON.stringify(out)}`)
+    const text = readFileSync(requestFile(RUNNING, id), 'utf8')
+    assert.deepEqual(parseRequest(text, id), { id, ...expected }, args.join(' '))
+    rmSync(requestFile(RUNNING, id))
+  })
+  const badMove = board_('goal', 'move', 'paper-metadata', 'g2', 'bottom', '--wait', '0')
+  assert.equal(badMove.code, 2)
 })

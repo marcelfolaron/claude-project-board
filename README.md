@@ -280,7 +280,8 @@ Subagents do not get the definition; only the main conversation does.
 ## Board CLI
 
 `cli/board` reads the boards and tasks of every session on this computer, for an agent or a person
-outside the sessions, such as a coordinator agent. It changes nothing. It needs Node 22.18 or later.
+outside the sessions, such as a coordinator agent. It changes a board only by asking the board in that
+session, and only where the option `coordinator_changes` is on. It needs Node 22.18 or later.
 
 Run it from the plugin's folder: your clone, or
 `~/.claude/plugins/marketplaces/project-board/cli/board` after an install from GitHub. It is not in
@@ -297,8 +298,45 @@ Run it from the plugin's folder: your clone, or
 board's name or the session title). A name or prefix that fits more than one session is an error that
 lists them: the CLI never picks one.
 
-Output is JSON on stdout: `"ok": true` with the result, or `"ok": false` with `error`. The exit code is 0,
-1 for an error (such as no session or more than one), or 2 for a usage error (with `usage`).
+### Changes
+
+| Command | What the board does |
+| --- | --- |
+| `board goal add <session> <text> [--top]` | Adds a goal at the end, or first with `--top`. A goal the board already has is refused. |
+| `board goal edit <session> <goal> <text>` | Changes a goal's words. |
+| `board goal move <session> <goal> top\|up\|down` | Moves a goal; the first two goals not done are the primary and the secondary goal. |
+| `board goal done\|undone\|delete <session> <goal>` | Ticks, unticks or deletes a goal. |
+| `board task add <session> <subject> [--goal gN\|no-goal] [--description D] [--status S] [--owner O]` | Adds a task through `TaskCreate`, under the goal named; with no goal named, under the primary goal, as the pane does. |
+| `board task edit <session> <task> [--subject S] [--goal G] [--description D] [--status S] [--owner O]` | Changes a task through `TaskUpdate`. A new subject keeps the task's goal tag; `--goal` changes it. |
+| `board task delete <session> <task>` | Deletes a task. |
+| `board task transfer --from <session> --task <task> --to <session> [--goal G]` | Adds the task to the target session (its description says where it came from), then marks it completed in the source session with a note that says where it went. The source is changed only after the target added the task. |
+| `board message <session> <text>` | An instruction from the coordinator: Claude gets it at once; an idle session starts a turn for it. |
+| `board receipt <session> <request-id>` | A request's receipt, or that it still waits. |
+
+How a change goes:
+
+1. The CLI writes a request file for the session, and waits for the receipt (15 s, or `--wait <seconds>`).
+2. The board in that session reads its requests every 3 s, applies each one as the pane would, and writes
+   a receipt: `applied` with what changed (the new goals and their revision, the task), or `refused` or
+   `failed` with the reason.
+3. Claude is told under its own header: "Project board change by the coordinator (an agent the person
+   lets manage the boards through the board CLI; not the person)". The turn a message starts is the
+   plugin's, and says that it is not your go for a merge, deploy, spend or delete.
+
+- `--request-id <id>`: the same id never runs twice; the CLI gives the receipt it has. A transfer run
+  again with its id goes on where it stopped.
+- `--if-goals <revision>` on a goal change: refused when the goals changed since `get` gave that revision.
+- A session that does not run applies the request when it starts. A board older than 0.9.0 applies it
+  after `/reload-plugins`. Until then the CLI answers `queued` and says why.
+- The board's own task calls pass its start rule and its delete guard, as the pane's do: those hold
+  Claude's calls only.
+- Rails, not locks: the CLI refuses a change to the session whose shell runs it (`CLAUDE_CODE_SESSION_ID`),
+  and refuses changes from a Claude Code shell (`CLAUDECODE`) unless `PROJECT_BOARD_COORDINATOR=1` says
+  that session is the coordinator. Anyone with a shell as you can write the request files.
+
+Output is JSON on stdout: `"ok": true` with the result, or `"ok": false` with `error` or the request's
+`status`. The exit code is 0 for done, 1 for an error or a refusal (such as no session or more than one),
+2 for a usage error (with `usage`), or 3 for a change sent but not applied yet (`queued`).
 
 What it reads:
 
@@ -320,6 +358,7 @@ meet half a file: run the command again.
 | --- | --- | --- |
 | `codex_marker` | `## Codex review` | The PRs tab shows the `### ` line of the newest review whose text starts with this. |
 | `idle_nudge_minutes` | `10` | How long a session sits idle with open tasks before the board tells it to go on. `0` turns it off. |
+| `coordinator_changes` | `false` | On: the board applies the board CLI's change requests, on every session's board. Off: it refuses them by receipt. Reading with the CLI works either way. |
 | `decisions_in_full` | `10` | How many of the decisions you decided last the definition gives Claude in full. The 40 before them go as one line each and are read with `search_decisions`; older ones are counted. `0` sends none in full. |
 
 ## Files
@@ -330,6 +369,9 @@ meet half a file: run the command again.
   definition, messages, PRs, findings and the decision log. A resumed session, also under another
   account that shares `plugins`, gets the same board. A session moved to the background gets a new
   session id and so a new board.
+- Board CLI: beside the board files, `requests/<session id>/` (the CLI's requests, waiting),
+  `receipts/<session id>/` (the board's answers, kept, so a request id never runs twice) and
+  `presence/<session id>.json` (the board's version and whether it takes changes, written every minute).
 
 ## Limits
 
@@ -348,9 +390,17 @@ Fixed values in the code (`hooks/register.tsx`, `hooks/messages.ts`); change the
 | A send with no answer, told to Claude | for 24 hours, by its first 160 characters; the Messages tab keeps it |
 | Project log | one per repository; only pinned decisions go to Claude, the rest through search |
 | Idle nudge | after 10 minutes idle with open tasks (option `idle_nudge_minutes`), once per set of open tasks |
+| Board CLI requests read | every 3 s while the board runs |
+| Board presence file | written at start and every minute; the CLI takes one older than 3 min as stale |
+| Board CLI wait for a receipt | 15 s by default (`--wait`) |
 | Merge check | one `gh pr view` per PR a main-conversation `gh pr merge` names, after the command; a merge named by a variable reads the tracked open PRs in the background |
 
 ## Known limits
+
+- Board CLI: Reply on a coordinator's message in the Messages tab does not reach the coordinator.
+  `changes` sees only what carries a time (see its `misses`). A moved task is marked completed in its
+  source session, so a bug made into that task closes there as fixed. One session open in two
+  processes at once (resumed twice) can apply a request twice.
 
 - With the `cc-plugin-sec-default` policy plugin, a person's mod gets no prompt or compaction hooks.
   So the board checks for a removed definition at the start of each turn only. If a compaction happens

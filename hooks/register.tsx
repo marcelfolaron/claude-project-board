@@ -57,6 +57,22 @@ import type { PaneActions } from './pane'
 import { expandHome, lineChanges, planFromRows } from './plan'
 import { DEFAULT_CODEX_MARKER, MERGE_VIEW_FIELDS, PR_VIEW_FIELDS, applyPrView, isOpenPr, mergeTargets, mergedSince, newPr, prTarget, prsFromRows } from './prs'
 import { STATUS_LABEL, folderSignature, isClaudeDelete, isTaskFileName, parseTaskFile, sameRows } from './tasks'
+import {
+  BOARD_VERSION,
+  COORDINATOR_OFF,
+  COORDINATOR_WAKE,
+  editedSubject,
+  findTask,
+  goalChange,
+  goalsRevision,
+  movedInNote,
+  movedOutNote,
+  parseRequest,
+  requestKind,
+  taggedSubject,
+  withNote,
+} from './requests'
+import type { Receipt, Request } from './requests'
 
 const PANE = 'project-board'
 const TITLE = 'Board'
@@ -68,6 +84,14 @@ const TASK_POLL_MS = 5000
 // PR status is read every 3 min while the PRs tab shows,
 // and when the person presses Refresh.
 const PR_REFRESH_MS = 180_000
+// The board CLI's request folder is read every 3 s, as quick as a pane change
+// reaches Claude; the CLI waits for the receipt.
+const REQUEST_POLL_MS = 3000
+// The presence file (board version, whether coordinator changes are on) is
+// written at start and every minute; the CLI takes one 3 min old as stale.
+const PRESENCE_MS = 60_000
+// A request file, and a receipt file, is named by its id.
+const REQUEST_FILE = /^[A-Za-z0-9_-]{1,80}\.json$/
 // The tool `$.tool.register` adds, as the model and the hooks name it (a
 // pattern: the generated tool types list it only once it is registered).
 const NOTE_FINDING_TOOL = /^mcp__project-board__note_finding$/
@@ -121,8 +145,13 @@ let codexMarker = DEFAULT_CODEX_MARKER
 let decisionsInFull = DECISIONS_IN_FULL
 // One PR read pass at a time; a pass asked for while one runs is skipped.
 let isReadingPrs = false
+// Whether this board applies the board CLI's requests (the
+// `coordinator_changes` option); off, each request gets a refusal receipt.
+let coordinatorChanges = false
+// One pass over the request folder at a time.
+let isReadingRequests = false
 
-type TaskFields = { subject?: string; description?: string; status?: TaskStatus | 'deleted' }
+type TaskFields = { subject?: string; description?: string; status?: TaskStatus | 'deleted'; owner?: string }
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 
@@ -1332,6 +1361,226 @@ async function nudgeIfIdle($: EngineInterface): Promise<void> {
   await $.prompt.submit({ text: nudgeText(idleNudgeMinutes, tasks, board.order, board.goals) })
 }
 
+// The board CLI's requests (hooks/requests.ts). A coordinator outside the
+// sessions asks this board for a change with a file; the board applies it as
+// the pane would, tells Claude under the coordinator's header, and answers
+// with a receipt the CLI waits for. The board's own task calls pass the start
+// gate as the pane's do: the gate holds Claude's calls only.
+async function requestPaths($: EngineInterface) {
+  const { sessionId, boardFile } = await where($)
+  const folder = boardFile.slice(0, boardFile.lastIndexOf('/'))
+  return {
+    sessionId,
+    requests: `${folder}/requests/${sessionId}`,
+    receipts: `${folder}/receipts/${sessionId}`,
+    presence: `${folder}/presence/${sessionId}.json`,
+  }
+}
+
+async function writePresence($: EngineInterface): Promise<void> {
+  const { sessionId, presence } = await requestPaths($)
+  const at = new Date(await $.clock.now()).toISOString()
+  await $.fs.write(presence, `${JSON.stringify({ sessionId, boardVersion: BOARD_VERSION, coordinatorChanges, at }, null, 2)}\n`)
+}
+
+async function receiptFor($: EngineInterface, requestId: string, kind: string, status: Receipt['status'], reason: string, extra: Partial<Receipt> = {}): Promise<Receipt> {
+  const at = new Date(await $.clock.now()).toISOString()
+  return { requestId, sessionId: await $.session.id(), kind, status, reason, changed: [], boardVersion: BOARD_VERSION, at, ...extra }
+}
+
+// Claude Code 2.1.332 has no `$.fs.rename` or `$.fs.remove`, so the board
+// claims a request by its receipt: `applying` before it applies it, the answer
+// after. The CLI reads a receipt it cannot parse (half written) again.
+async function writeReceipt($: EngineInterface, receipt: Receipt): Promise<void> {
+  const { receipts } = await requestPaths($)
+  await $.fs.write(`${receipts}/${receipt.requestId}.json`, `${JSON.stringify(receipt, null, 2)}\n`)
+}
+
+// The request file of an answered request goes; where the engine cannot remove
+// a file, the CLI removes it once it read the answer.
+async function dropRequest($: EngineInterface, path: string): Promise<void> {
+  try {
+    await $.fs.remove(path)
+  } catch {
+    // swallow-ok: the receipt keeps the request from running again
+  }
+}
+
+// A request the board was applying when it stopped: whether it was applied is
+// not known, so it is not applied again.
+async function recoverApplying($: EngineInterface): Promise<void> {
+  const { receipts } = await requestPaths($)
+  if (!(await $.fs.exists(receipts))) return
+  for (const entry of await $.fs.list(receipts)) {
+    if (!REQUEST_FILE.test(entry.name)) continue
+    let held: Partial<Receipt> | null = null
+    try {
+      held = JSON.parse(String(await $.fs.read(`${receipts}/${entry.name}`))) as Partial<Receipt>
+    } catch {
+      continue
+    }
+    if (held?.status !== 'applying') continue
+    const reason = 'The board stopped while it applied this request, so it may or may not have been applied: read the board before you send it again.'
+    await writeReceipt($, await receiptFor($, entry.name.slice(0, -'.json'.length), held.kind ?? '', 'unknown', reason))
+  }
+}
+
+// Each request in the order it came; one with a receipt already is not run again.
+async function readRequests($: EngineInterface): Promise<void> {
+  if (!isBoardStarted || isReadingRequests) return
+  isReadingRequests = true
+  try {
+    const { requests, receipts } = await requestPaths($)
+    if (!(await $.fs.exists(requests))) return
+    const entries = (await $.fs.list(requests)).filter(entry => REQUEST_FILE.test(entry.name))
+    entries.sort((a, b) => a.mtimeMs - b.mtimeMs || a.name.localeCompare(b.name))
+    for (const entry of entries) {
+      const id = entry.name.slice(0, -'.json'.length)
+      const path = `${requests}/${entry.name}`
+      if (await $.fs.exists(`${receipts}/${id}.json`)) {
+        await dropRequest($, path)
+        continue
+      }
+      const text = String(await $.fs.read(path))
+      await writeReceipt($, await receiptFor($, id, requestKind(text), 'applying', ''))
+      await writeReceipt($, await answerRequest($, id, text))
+      await dropRequest($, path)
+    }
+  } finally {
+    isReadingRequests = false
+  }
+}
+
+async function answerRequest($: EngineInterface, id: string, text: string): Promise<Receipt> {
+  const request = parseRequest(text, id)
+  if (typeof request === 'string') return receiptFor($, id, requestKind(text), 'refused', request)
+  if (!coordinatorChanges) return receiptFor($, id, request.kind, 'refused', COORDINATOR_OFF)
+  try {
+    return await applyRequest($, request)
+  } catch (error) {
+    return receiptFor($, id, request.kind, 'failed', errorText(error))
+  }
+}
+
+const callFailure = (ran: { deny?: string; isError?: boolean; text?: string }): { status: 'refused' | 'failed'; reason: string } | null =>
+  ran.deny !== undefined ? { status: 'refused', reason: ran.deny } : ran.isError === true ? { status: 'failed', reason: ran.text ?? 'the tool reported an error' } : null
+
+const coordinatorChange = (key: string, text: string): PendingChange => ({ key: `coord:${key}`, text, by: 'coordinator' })
+
+async function applyRequest($: EngineInterface, request: Request): Promise<Receipt> {
+  const applied = (changed: string[], extra: Partial<Receipt> = {}) => receiptFor($, request.id, request.kind, 'applied', '', { changed, ...extra })
+  const refused = (reason: string) => receiptFor($, request.id, request.kind, 'refused', reason)
+  const at = new Date(await $.clock.now()).toISOString()
+  if (request.kind === 'message') {
+    const entry: MessageEntry = { id: `coordinator-${request.id}`, dir: 'in', peer: 'Coordinator', address: 'local:coordinator', text: clip(request.text), at, isHandled: true }
+    await changeBoard($, b => ({ ...b, messages: [...b.messages, entry] }))
+    await queueChange($, coordinatorChange(`message:${request.id}`, `the coordinator says:\n${request.text}`))
+    await flushChanges($)
+    const woke = await wakeForCoordinator($)
+    return applied([woke ? 'message delivered; the idle session started a turn for it' : 'message delivered; Claude reads it now, or at its next turn when busy'])
+  }
+  if (request.kind.startsWith('goal.')) {
+    const verdict = goalChange(await read($, boardAtom), request)
+    if (typeof verdict === 'string') return refused(verdict)
+    const board = await changeBoard($, b => ({ ...b, goals: verdict.goals }))
+    await queueChange($, coordinatorChange('goals', verdict.line))
+    return applied([verdict.line], { goals: board.goals, goalsRevision: goalsRevision(board.goals) })
+  }
+  await refreshTasks($, true)
+  const tasks = await read($, tasksAtom)
+  const { goals } = await read($, boardAtom)
+  switch (request.kind) {
+    case 'task.add': {
+      const subject = taggedSubject(request.subject, request.goal, goals)
+      if (typeof subject !== 'string') return refused(subject.refusal)
+      const description = request.from ? withNote(request.description, movedInNote(request.from, at)) : request.description
+      const ran = await $.tool.call({ tool: 'TaskCreate', subject, description })
+      const failure = callFailure(ran)
+      if (failure !== null) return receiptFor($, request.id, request.kind, failure.status, `TaskCreate: ${failure.reason}`)
+      const id = (ran.result as { task?: { id?: string } } | undefined)?.task?.id ?? ''
+      if (id === '') return receiptFor($, request.id, request.kind, 'failed', 'TaskCreate gave no task id.')
+      const line = request.from
+        ? `added task #${id}: ${quote(subject)}, moved here from session ${request.from.name || request.from.sessionId.slice(0, 8)} (task #${request.from.taskId} there)`
+        : `added task #${id}: ${quote(subject)}`
+      const more: TaskFields = { ...(request.status ? { status: request.status } : {}), ...(request.owner !== undefined ? { owner: request.owner } : {}) }
+      if (Object.keys(more).length > 0) {
+        const updated = callFailure(await $.tool.call({ tool: 'TaskUpdate', taskId: id, ...more }))
+        if (updated !== null) {
+          await queueChange($, coordinatorChange(`task:${id}:new`, line))
+          return receiptFor($, request.id, request.kind, 'failed', `Task #${id} was added, but setting its status or owner failed: ${updated.reason}`, { changed: [line], task: { id, subject, status: 'pending' } })
+        }
+      }
+      await refreshTasks($, true)
+      await queueChange($, coordinatorChange(`task:${id}:new`, line))
+      return applied([line], { task: { id, subject, status: request.status ?? 'pending' } })
+    }
+    case 'task.edit': {
+      const task = findTask(tasks, request.task)
+      if (task === undefined) return refused(`There is no task #${request.task} on this board.`)
+      const subject = editedSubject(task.subject, request.subject, request.goal, goals)
+      if (subject !== undefined && typeof subject !== 'string') return refused(subject.refusal)
+      const fields: TaskFields = {
+        ...(subject !== undefined ? { subject } : {}),
+        ...(request.description !== undefined ? { description: request.description } : {}),
+        ...(request.status ? { status: request.status } : {}),
+        ...(request.owner !== undefined ? { owner: request.owner } : {}),
+      }
+      const failure = callFailure(await $.tool.call({ tool: 'TaskUpdate', taskId: task.id, ...fields }))
+      if (failure !== null) return receiptFor($, request.id, request.kind, failure.status, `TaskUpdate: ${failure.reason}`)
+      const lines = [
+        ...(fields.subject !== undefined ? [`task #${task.id} renamed to ${quote(fields.subject)}`] : []),
+        ...(fields.description !== undefined ? [fields.description.trim() === '' ? `task #${task.id} description cleared` : `task #${task.id} description now:\n${fields.description.trim()}`] : []),
+        ...(request.status ? [`task #${task.id} set to ${STATUS_LABEL[request.status].toLowerCase()}`] : []),
+        ...(fields.owner !== undefined ? [fields.owner === '' ? `task #${task.id} owner cleared` : `task #${task.id} owner set to ${quote(fields.owner)}`] : []),
+      ]
+      for (const [n, line] of lines.entries()) await queueChange($, coordinatorChange(`task:${task.id}:edit:${request.id}:${n}`, line))
+      await refreshTasks($, true)
+      const now = findTask(await read($, tasksAtom), task.id)
+      return applied(lines, { task: { id: task.id, subject: now?.subject ?? task.subject, status: now?.status ?? task.status } })
+    }
+    case 'task.delete': {
+      const task = findTask(tasks, request.task)
+      if (task === undefined) return refused(`There is no task #${request.task} on this board.`)
+      const failure = callFailure(await $.tool.call({ tool: 'TaskUpdate', taskId: task.id, status: 'deleted' }))
+      if (failure !== null) return receiptFor($, request.id, request.kind, failure.status, `TaskUpdate: ${failure.reason}`)
+      await changeBoard($, b => ({ ...b, order: b.order.filter(one => one !== task.id) }))
+      await refreshTasks($, true)
+      const line = `deleted task #${task.id} (${quote(task.subject)})`
+      await queueChange($, coordinatorChange(`task:${task.id}:deleted`, line))
+      return applied([line], { task: { id: task.id, subject: task.subject, status: 'deleted' } })
+    }
+    case 'task.move-out': {
+      const task = findTask(tasks, request.task)
+      if (task === undefined) return refused(`There is no task #${request.task} on this board.`)
+      const description = withNote(task.description, movedOutNote(request.to, at))
+      const failure = callFailure(await $.tool.call({ tool: 'TaskUpdate', taskId: task.id, status: 'completed', description }))
+      if (failure !== null) return receiptFor($, request.id, request.kind, failure.status, `TaskUpdate: ${failure.reason}`)
+      await refreshTasks($, true)
+      const line = `task #${task.id} (${quote(task.subject)}) moved to session ${request.to.name || request.to.sessionId.slice(0, 8)} as task #${request.to.taskId}: it is completed here; do not work on it in this session`
+      await queueChange($, coordinatorChange(`task:${task.id}:moved`, line))
+      return applied([line], { task: { id: task.id, subject: task.subject, status: 'completed' } })
+    }
+    default:
+      return refused('Not a request this board applies.')
+  }
+}
+
+// An idle main loop starts a turn for the coordinator's instruction. The turn
+// is the plugin's, framed as its message, and counts as no act of the person.
+async function wakeForCoordinator($: EngineInterface): Promise<boolean> {
+  if ((await read($, turnStateAtom)) !== 'idle' || isWakePending) return false
+  isWakePending = true
+  try {
+    const submitted = (await $.prompt.submit({ text: COORDINATOR_WAKE })) as { drop?: unknown }
+    if (submitted.drop === undefined) return true
+    isWakePending = false
+    return false
+  } catch (error) {
+    isWakePending = false
+    throw error
+  }
+}
+
 // Registers `/board`, then loads the board and starts the poll, once per load.
 // A process that holds no session refuses the register ("no session is bound
 // in this process": the terminal a session left for the background still
@@ -1365,6 +1614,14 @@ async function startBoard($: EngineInterface): Promise<boolean> {
     await showNotice($, `Loading the board failed: ${errorText(error)}`)
   }
   if ((await read($, pendingAtom)).length > 0) scheduleFlush($)
+  try {
+    await recoverApplying($)
+    await writePresence($)
+  } catch (error) {
+    await showNotice($, `Starting the board CLI requests failed: ${errorText(error)}`)
+  }
+  $.clock.every(REQUEST_POLL_MS, () => run($, readRequests($), 'Reading the board CLI requests'))
+  $.clock.every(PRESENCE_MS, () => run($, writePresence($), 'Writing the board presence file'))
   if (isNewProcess) {
     isNewProcess = false
     try {
@@ -1410,6 +1667,7 @@ export const register: Register = (on, options) => {
   idleNudgeMinutes = typeof minutes === 'number' && Number.isFinite(minutes) ? minutes : 0
   const inFull = (options as Record<string, unknown>).decisions_in_full
   decisionsInFull = typeof inFull === 'number' && Number.isFinite(inFull) && inFull >= 0 ? inFull : DECISIONS_IN_FULL
+  coordinatorChanges = (options as Record<string, unknown>).coordinator_changes === true
 
   // Claude's note_finding: the finding goes on the board; Claude is told its id.
   on('tool.run', { tool: NOTE_FINDING_TOOL }, async ($, e) => {
@@ -1574,10 +1832,11 @@ export const register: Register = (on, options) => {
     return ran
   }).catch(($, e, next) => next(e))
 
-  // Only the person deletes tasks, in the pane (decision d13): the model's
-  // TaskUpdate to `deleted`, in the main loop or a subagent, is refused before
-  // it runs. The engine raises the model's calls; the pane's own delete is
-  // this plugin's `$.tool.call`, which `next.origin` names.
+  // Only the person deletes tasks, in the pane (decision d13), and the
+  // coordinator through the board CLI: the model's TaskUpdate to `deleted`, in
+  // the main loop or a subagent, is refused before it runs. The engine raises
+  // the model's calls; the pane's delete and a coordinator's request are this
+  // plugin's `$.tool.call`, which `next.origin` names.
   on('tool.call', { tool: 'TaskUpdate' }, async ($, e, next) => {
     if (isClaudeDelete(e, next.origin.plugin)) return { deny: DELETE_REFUSAL }
     // While a goal is open: an open task keeps its goal tag through a rename,

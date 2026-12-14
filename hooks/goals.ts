@@ -108,7 +108,7 @@ export function updateRefusal(
       ? `the board starts tasks of the primary goal ${primary.id} (${shorten(primary.text, GOAL_WORDS_KEPT)}) and, while every open ${primary.id} task waits, of the secondary goal ${secondary.id} (${shorten(secondary.text, GOAL_WORDS_KEPT)})`
       : `the board starts tasks of the primary goal ${primary.id} (${shorten(primary.text, GOAL_WORDS_KEPT)})`
     const serves = secondary ? `${primary.id} or ${secondary.id}` : primary.id
-    return `The project board did not start task #${id}: it is filed under ${tag.id}, and ${startable}. Only the person moves goals: they tick a goal or reorder the goals on the board's Project tab. If this task serves ${serves}, change its tag (TaskUpdate, subject) and start it. If the person asked for this task now, tell them in one line that it is filed under ${tag.id} and that moving ${tag.id} up to one of the first two open goals starts it.`
+    return `The project board did not start task #${id}: it is filed under ${tag.id}, and ${startable}. Claude does not move goals: the person does, on the board's Project tab, and so may a coordinator agent the person lets manage the boards. If this task serves ${serves}, change its tag (TaskUpdate, subject) and start it. If the person asked for this task now, tell them in one line that it is filed under ${tag.id} and that moving ${tag.id} up to one of the first two open goals starts it.`
   }
   return `The project board did not start task #${id}: ${whyNoTag(tag)}. Give it its tag first (TaskUpdate, subject), then start it. ${howToTag(goals, primary)}`
 }
@@ -221,7 +221,7 @@ export const ADD_GOAL_SPEC = {
     "When the person names a goal or milestone of this session that is not on the board, or asks you to write the session's goals. Not for a step of a goal that is on the board (make a task), and not for something you noticed (note a finding).",
   searchHint: 'add goal milestone project board',
   description:
-    "Adds a goal at the end of the goals on this session's project board. The person sees it on the Project tab, marked as added by Claude, and can edit, move or delete it. The first goal not done is the primary goal and the next one the secondary goal, so the tasks of a goal you add can be started only when it is one of these two: when the goals before it are done or the person moves it up. Only the person ticks, reorders, edits and deletes goals. Write the goal as an outcome, with how one sees that it is reached, in one or two sentences.",
+    "Adds a goal at the end of the goals on this session's project board. The person sees it on the Project tab, marked as added by Claude, and can edit, move or delete it. The first goal not done is the primary goal and the next one the secondary goal, so the tasks of a goal you add can be started only when it is one of these two: when the goals before it are done or the person moves it up. Only the person, and a coordinator agent the person lets manage the boards, ticks, reorders, edits and deletes goals. Write the goal as an outcome, with how one sees that it is reached, in one or two sentences.",
   inputSchema: {
     type: 'object',
     properties: {

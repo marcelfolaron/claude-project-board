@@ -218,9 +218,14 @@ export type BoardFile = {
   updatedAt: string
 }
 
-// One change the person made in the pane, waiting to go to Claude. A later
-// change with the same key replaces it.
-export type PendingChange = { key: string; text: string }
+// One change the person made in the pane, or the coordinator through the board
+// CLI (`by`), waiting to go to Claude. A later change with the same key replaces it.
+export type PendingChange = {
+  key: string
+  text: string
+  /** Set on a change the board CLI asked for: Claude reads it under the coordinator's header. */
+  by?: 'coordinator'
+}
 
 // A session or agent ListAgents listed.
 export type Peer = { name: string; ref: string; kind: string; status: string }
