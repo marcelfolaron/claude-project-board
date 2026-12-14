@@ -189,6 +189,11 @@ test('the definition keeps to its budget: the newest decisions always, in full w
   const ids = [...big.matchAll(/^- d(\d+) \(/gm)].map(m => Number(m[1]))
   expect(ids).toEqual([...ids].sort((a, b) => a - b))
 
+  // Every decision in full: no line about searching the log, as the log holds nothing more.
+  const whole = definitionText({ ...EMPTY_BOARD, decisions: [decided(1), decided(2)] }, [])
+  expect(whole).toContain("The person's decisions in this session (their decision log, the record; follow them, and ask before going against one):\n- d1 (2026-12-01): Question 1? → answer 1\n- d2 (2026-12-01): Question 2? → answer 2")
+  expect(whole).not.toContain('decisions in the log')
+
   // A decision decided last is among the newest, wherever it stands in the log.
   const late = [{ ...decided(1), decidedAt: '2026-12-02T00:00:00Z' }, decided(2), decided(3)]
   const lateText = definitionText({ ...EMPTY_BOARD, decisions: late }, [], [], '', [], { decisionsInFull: 1, budget: 0 })

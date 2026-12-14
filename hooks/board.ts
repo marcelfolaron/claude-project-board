@@ -496,11 +496,26 @@ export function definitionText(
   const fixed = sizeOf([...head, ...decisionsHeader, ...pinLines, ...trackedHeader, ...tracked, ...othersCountLine(others.length), ...findingsTail, ...blockers, footer])
   const room = Math.max(0, (told.budget ?? DEFINITION_BUDGET) - fixed)
 
-  // The newest decisions: the first `inFull` always, in full while they fit
-  // (their half of the room when there are findings to list too), the earlier
-  // ones in short while they fit.
+  // The newest of the other open findings, by id and title, while they fit:
+  // first in up to half the room, then in what the decisions leave.
+  const findingLine = (f: Finding): string => `- open finding ${f.id} (${f.severity}): ${brief(f.title, FINDING_TITLE_KEPT).text}`
+  const newestOthers = [...others].reverse()
+  const listedFindings = new Set<string>()
+  let findingsUsed = 0
+  const fillFindings = (limit: number): void => {
+    for (const f of newestOthers.slice(listedFindings.size)) {
+      const size = findingLine(f).length + 1
+      if (findingsUsed + size > limit) return
+      listedFindings.add(f.id)
+      findingsUsed += size
+    }
+  }
+  fillFindings(Math.floor(room / 2))
+
+  // The newest decisions: the first `inFull` always, in full while they fit,
+  // the earlier ones in short while they fit, in the room the findings left.
   const inFull = Math.max(0, Math.floor(told.decisionsInFull ?? DECISIONS_IN_FULL))
-  const decisionRoom = others.length > 0 ? Math.floor(room / 2) : room
+  const decisionRoom = room - findingsUsed
   const decisionLines = new Map<string, string>()
   let used = 0
   let isFullLeft = true
@@ -516,27 +531,21 @@ export function definitionText(
     decisionLines.set(d.id, line)
     used += line.length + 1
   }
-
-  // The newest of the other open findings, by id and title, while they fit.
-  const findingRoom = Math.max(0, room - used)
-  const listedFindings = new Set<string>()
-  let findingsUsed = 0
-  for (const f of [...others].reverse()) {
-    const line = `- open finding ${f.id} (${f.severity}): ${brief(f.title, FINDING_TITLE_KEPT).text}`
-    if (findingsUsed + line.length + 1 > findingRoom) break
-    listedFindings.add(f.id)
-    findingsUsed += line.length + 1
-  }
+  fillFindings(room - used)
 
   const lines = [...head]
-  if (standing.length > 0) lines.push(...decisionsHeader, ...standing.flatMap(d => decisionLines.get(d.id) ?? []))
+  if (standing.length > 0) {
+    // Every decision told in full: the log has nothing more to give, so no line about searching it.
+    const isAllFull = standing.every(d => decisionLines.get(d.id) === `- ${decisionLine(d)}`)
+    lines.push(...(isAllFull ? decisionsHeader.slice(0, 1) : decisionsHeader), ...standing.flatMap(d => decisionLines.get(d.id) ?? []))
+  }
   lines.push(...pinLines)
   if (isTracking) {
     const listed = others.filter(f => listedFindings.has(f.id))
     lines.push(
       ...trackedHeader,
       ...tracked,
-      ...listed.map(f => `- open finding ${f.id} (${f.severity}): ${brief(f.title, FINDING_TITLE_KEPT).text}`),
+      ...listed.map(findingLine),
       ...othersCountLine(others.length - listed.length),
       ...findingsTail,
       ...blockers,
