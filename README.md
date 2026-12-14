@@ -45,6 +45,24 @@ claude plugin install project-board@project-board
 A running session loads it after `/reload-plugins`; a new session loads it at start. Then type
 `/board`.
 
+### Settings
+
+Add two settings to `~/.claude/settings.json` (with `CLAUDE_CONFIG_DIR` set, to the `settings.json` in
+that folder; with several accounts, to each account's). Merge them into what is there. Claude Code reads
+them when a session starts, so restart a running session after the change.
+
+```json
+{
+  "env": { "CLAUDE_CODE_ENABLE_TODO_TOOLS": "1" },
+  "tui": "fullscreen"
+}
+```
+
+- `CLAUDE_CODE_ENABLE_TODO_TOOLS`: Claude Code 2.1.233 and later leaves the task tools out on Opus 4.8,
+  Sonnet 5, Fable 5 and newer models unless it is set. Without them Claude makes no tasks and the Tasks
+  tab stays empty.
+- `tui`: the pane docks beside the transcript only in the fullscreen interface.
+
 To run your own changes, install from a local clone instead: `claude plugin marketplace add
 <path to the clone>`. The plugin's source is `./`, so sessions then read that folder itself, not a
 copy: a change there reaches a session at its next `/reload-plugins` or start, with no reinstall.
@@ -258,6 +276,43 @@ command's result, and the delete refusal as the tool's error.
   conversation (a bare name behind ToolSearch) until a compaction or a new conversation.
 
 Subagents do not get the definition; only the main conversation does.
+
+## Board CLI
+
+`cli/board` reads the boards and tasks of every session on this computer, for an agent or a person
+outside the sessions, such as a coordinator agent. It changes nothing. It needs Node 22.18 or later.
+
+Run it from the plugin's folder: your clone, or
+`~/.claude/plugins/marketplaces/project-board/cli/board` after an install from GitHub. It is not in
+`bin/`, so sessions do not get it as a command.
+
+| Command | What it gives |
+| --- | --- |
+| `board sessions [--all]` | The running sessions: id, name, account, folder, status (such as idle or busy), Claude Code version, the primary and secondary goal, task counts and blocker counts. `--all` adds every board kept on this computer that holds something. |
+| `board get <session>` | One session's board file, its tasks in board order (each with its goal tag, the goal's role now, owner and file time) and its blockers. |
+| `board blockers [<session>]` | Open questions to you, decisions Claude recorded that you have not confirmed, messages to other sessions with no answer, bugs not closed. Without a session: each running session that has one. |
+| `board changes --since <time> [<session>]` | What changed after the time (an ISO time, or an age: `30m`, `2h`, `1d`): tasks by their file time, decisions, bugs and messages by their own times, and the goals as they are now when the board changed. `misses` says what it cannot see. |
+
+`<session>` is a session id, a unique id prefix of 4 or more characters, or a session's name (the
+board's name or the session title). A name or prefix that fits more than one session is an error that
+lists them: the CLI never picks one.
+
+Output is JSON on stdout: `"ok": true` with the result, or `"ok": false` with `error`. The exit code is 0,
+1 for an error (such as no session or more than one), or 2 for a usage error (with `usage`).
+
+What it reads:
+
+- The config folders: `$CLAUDE_CONFIG_DIR`, `~/.claude` and each account folder under
+  `~/.claude-accounts` (quota-rotate's layout), or the colon-separated list in
+  `PROJECT_BOARD_CONFIG_DIRS`. A folder reached through a link counts once.
+- Board files and tasks, as under Files.
+- Whether a session runs: Claude Code's record of each running process
+  (`<config folder>/sessions/<pid>.json`), and whether that process is alive. That record is not a
+  documented interface. If a Claude Code release changes it, sessions show as not running, and
+  `--all` still lists their boards.
+
+A board file that is not JSON shows as `unreadable`. The board writes its file in place, so the CLI can
+meet half a file: run the command again.
 
 ## Options
 
